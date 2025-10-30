@@ -23,11 +23,11 @@ input ENUM_TIMEFRAMES TF_HTF  = PERIOD_H1;       // Higher Timeframe for Bias
 input group "=== Pivot / Detection ==="
 input int pivotLeft = 3;                          // Pivot Left Window
 input int pivotRight = 2;                         // Pivot Right Window (ลดลง = เร็วขึ้น)
-input int minSpanBars = 10;                       // Minimum Span Between Pivots
-input int lookaheadBars = 15;                     // Lookahead Bars for Breakout (ลดลง)
-input double levelTolerance = 0.008;              // Level Tolerance (0.8% - ผ่อนปรน)
-input double shoulderTolerance = 0.020;           // Shoulder Tolerance (2% - ผ่อนปรน)
-input int triMinTouches = 2;                      // Triangle Min Touches Per Side
+input int minSpanBars = 15;                       // Minimum Span Between Pivots (เพิ่ม quality)
+input int lookaheadBars = 10;                     // Lookahead Bars for Breakout (ลดลงอีก)
+input double levelTolerance = 0.006;              // Level Tolerance (0.6% - เข้มงวดขึ้น)
+input double shoulderTolerance = 0.015;           // Shoulder Tolerance (1.5% - เข้มงวดขึ้น)
+input int triMinTouches = 3;                      // Triangle Min Touches Per Side (เพิ่ม)
 input int triWindowBars = 60;                     // Triangle Window Bars
 input bool useAggressiveEntry = true;             // Use Aggressive Entry (wick breakout)
 
@@ -35,10 +35,10 @@ input bool useAggressiveEntry = true;             // Use Aggressive Entry (wick 
 //| Input Parameters - Filters                                        |
 //+------------------------------------------------------------------+
 input group "=== Filters ==="
-input bool useHTFBias = false;                    // Use HTF Bias Filter (ปิดชั่วคราว)
+input bool useHTFBias = true;                     // Use HTF Bias Filter (เปิด - เทรดตาม trend)
 input bool useATRFilter = true;                   // Use ATR Regime Filter
 input int atrPeriod = 14;                         // ATR Period
-input double atrMin = 0.0;                        // ATR Min (points)
+input double atrMin = 200.0;                      // ATR Min (points) - กรอง low volatility
 input double atrMax = 100000.0;                   // ATR Max (points)
 input bool enableSessionFilter = false;           // Enable Session Filter
 input int sessionStart = 700;                     // Session Start (HHMM)
@@ -50,11 +50,11 @@ input int obFvgMaxDistancePoints = 300;           // OB/FVG Max Distance (points
 //| Input Parameters - Risk & Trade Management                        |
 //+------------------------------------------------------------------+
 input group "=== Risk / Trade ==="
-input double riskPercent = 1.0;                   // Risk Percent Per Trade
-input int minSLpoints = 150;                      // Minimum SL (points)
-input double rrTarget = 1.8;                      // Risk/Reward Target
-input double partialTP1RR = 1.0;                  // Partial TP1 RR Level
-input double partialTP1ClosePercent = 50.0;       // Partial TP1 Close %
+input double riskPercent = 0.8;                   // Risk Percent Per Trade (ลด risk)
+input int minSLpoints = 400;                      // Minimum SL (points) - กว้างขึ้น
+input double rrTarget = 2.2;                      // Risk/Reward Target (เพิ่ม RR)
+input double partialTP1RR = 1.2;                  // Partial TP1 RR Level (รอให้ไกลขึ้น)
+input double partialTP1ClosePercent = 40.0;       // Partial TP1 Close % (ปิดน้อยลง)
 input bool enableTrailing = false;                // Enable ATR Trailing
 input double atrMult = 2.0;                       // ATR Multiplier for Trailing
 
@@ -107,6 +107,8 @@ struct PivotPoint
 string g_symbol;
 int g_lastPatternBreakIndex = -1;
 datetime g_lastBarTime = 0;
+datetime g_lastTradeTime = 0;               // Track last trade time
+int g_tradeCooldownBars = 10;               // Minimum bars between trades (เพิ่มเป็น 10)
 bool g_partialTaken = false;
 bool g_beMoveDone = false;
 
@@ -166,15 +168,12 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTick()
 {
-   // Check for new bar (allow intra-bar entries if aggressive mode)
+   // Check for new bar (ALWAYS wait for new bar to prevent slowdown)
    datetime currentBarTime = iTime(g_symbol, TF_Exec, 0);
-   if(!useAggressiveEntry)
-   {
-      if(currentBarTime == g_lastBarTime)
-         return;
-      
-      g_lastBarTime = currentBarTime;
-   }
+   if(currentBarTime == g_lastBarTime)
+      return;
+   
+   g_lastBarTime = currentBarTime;
    
    // Update dashboard
    UpdateDashboard();
@@ -231,11 +230,26 @@ void OnTick()
 //+------------------------------------------------------------------+
 void ProcessSignal(PatternSignal &sig)
 {
-   // Check for duplicate
+   // Check for duplicate pattern index
    if(sig.breakIdx == g_lastPatternBreakIndex)
    {
-      if(Debug) Print("Duplicate signal prevented");
+      if(Debug) Print("Duplicate signal prevented (same breakIdx)");
       return;
+   }
+   
+   // Check cooldown period - prevent trading too frequently
+   datetime currentTime = iTime(g_symbol, TF_Exec, 0);
+   int barsSinceLastTrade = 0;
+   
+   if(g_lastTradeTime > 0)
+   {
+      barsSinceLastTrade = Bars(g_symbol, TF_Exec, g_lastTradeTime, currentTime);
+      
+      if(barsSinceLastTrade < g_tradeCooldownBars)
+      {
+         if(Debug) Print("Trade cooldown active: ", barsSinceLastTrade, "/", g_tradeCooldownBars, " bars");
+         return;
+      }
    }
    
    // Apply filters
@@ -249,13 +263,14 @@ void ProcessSignal(PatternSignal &sig)
    if(PlaceTrade(sig))
    {
       g_lastPatternBreakIndex = sig.breakIdx;
+      g_lastTradeTime = currentTime;
       g_partialTaken = false;
       g_beMoveDone = false;
       
       // Draw pattern on chart
       DrawPattern(sig);
       
-      if(Debug) Print("Trade opened successfully");
+      if(Debug) Print("Trade opened successfully at ", TimeToString(currentTime));
    }
 }
 
@@ -273,7 +288,7 @@ bool FindHeadAndShoulders(PatternSignal &out)
    int size = ArraySize(pivots);
    if(size < 3) return false;
    
-   // Search for H&S pattern in recent pivots
+   // Search for H&S pattern in recent pivots (most recent first)
    for(int i = size - 3; i >= MathMax(0, size - 20); i--)
    {
       int lsIdx = pivots[i].index;
@@ -291,6 +306,10 @@ bool FindHeadAndShoulders(PatternSignal &out)
       
       if(span1 < minSpanBars || span2 < minSpanBars) continue;
       if(totalSpan > triWindowBars * 4) continue;
+      
+      // Skip if pattern is too old (prevent detecting old patterns)
+      int currentBarIndex = Bars(g_symbol, TF_Exec) - 1;
+      if(currentBarIndex - rsIdx > lookaheadBars + 5) continue;
       
       // Head must be highest
       if(hPrice <= lsPrice || hPrice <= rsPrice) continue;
@@ -366,7 +385,7 @@ bool FindInverseHeadAndShoulders(PatternSignal &out)
    int size = ArraySize(pivots);
    if(size < 3) return false;
    
-   // Search for inverse H&S pattern
+   // Search for inverse H&S pattern (most recent first)
    for(int i = size - 3; i >= MathMax(0, size - 20); i--)
    {
       int lsIdx = pivots[i].index;
@@ -384,6 +403,10 @@ bool FindInverseHeadAndShoulders(PatternSignal &out)
       
       if(span1 < minSpanBars || span2 < minSpanBars) continue;
       if(totalSpan > triWindowBars * 4) continue;
+      
+      // Skip if pattern is too old (prevent detecting old patterns)
+      int currentBarIndex = Bars(g_symbol, TF_Exec) - 1;
+      if(currentBarIndex - rsIdx > lookaheadBars + 5) continue;
       
       // Head must be lowest
       if(hPrice >= lsPrice || hPrice >= rsPrice) continue;
@@ -460,7 +483,7 @@ bool FindDoubleTopBottom(PatternSignal &out, bool isTop)
    int size = ArraySize(pivots);
    if(size < 2) return false;
    
-   // Search for double pattern
+   // Search for double pattern (most recent first)
    for(int i = size - 2; i >= MathMax(0, size - 15); i--)
    {
       int idx1 = pivots[i].index;
@@ -472,6 +495,10 @@ bool FindDoubleTopBottom(PatternSignal &out, bool isTop)
       // Check span
       int span = idx2 - idx1;
       if(span < minSpanBars || span > triWindowBars * 2) continue;
+      
+      // Skip if pattern is too old
+      int currentBarIndex = Bars(g_symbol, TF_Exec) - 1;
+      if(currentBarIndex - idx2 > lookaheadBars + 5) continue;
       
       // Check level similarity
       double priceDiff = MathAbs(price1 - price2) / price1;
@@ -792,16 +819,22 @@ bool PlaceTrade(const PatternSignal &sig)
    double slDistance = MathAbs(price - sl);
    double slPoints = slDistance / _Point;
    
-   // Ensure minimum SL
-   if(slPoints < minSLpoints)
+   // Ensure minimum SL distance
+   double minStopLevel = SymbolInfoInteger(g_symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
+   double requiredDistance = MathMax(minSLpoints * _Point, minStopLevel * 1.5);
+   
+   if(slDistance < requiredDistance)
    {
-      slDistance = minSLpoints * _Point;
+      slDistance = requiredDistance;
       sl = (sig.direction == "BUY") ? price - slDistance : price + slDistance;
-      slPoints = minSLpoints;
+      slPoints = slDistance / _Point;
    }
    
-   // Calculate TP
+   // Calculate TP with minimum distance check
    double tpDistance = slDistance * rrTarget;
+   if(tpDistance < requiredDistance)
+      tpDistance = requiredDistance * 1.2;
+      
    double tp = (sig.direction == "BUY") ? price + tpDistance : price - tpDistance;
    
    // Calculate lot size
@@ -812,11 +845,21 @@ bool PlaceTrade(const PatternSignal &sig)
       return false;
    }
    
-   // Normalize prices
+   // Normalize prices with proper tick alignment
    double tickSize = SymbolInfoDouble(g_symbol, SYMBOL_TRADE_TICK_SIZE);
    price = NormalizeDouble(price, _Digits);
    sl = NormalizeDouble(MathRound(sl / tickSize) * tickSize, _Digits);
    tp = NormalizeDouble(MathRound(tp / tickSize) * tickSize, _Digits);
+   
+   // Final validation - ensure SL/TP distances meet broker requirements
+   double finalSLdist = MathAbs(price - sl);
+   double finalTPdist = MathAbs(tp - price);
+   
+   if(finalSLdist < minStopLevel || finalTPdist < minStopLevel)
+   {
+      if(Debug) Print("SL/TP too close to price. SL dist: ", finalSLdist/_Point, " TP dist: ", finalTPdist/_Point, " Min: ", minStopLevel/_Point);
+      return false;
+   }
    
    // Prepare trade request
    MqlTradeRequest request = {};
@@ -868,17 +911,18 @@ bool PlaceTrade(const PatternSignal &sig)
 double CalculateSL(const PatternSignal &sig, double entryPrice)
 {
    double sl = 0.0;
-   double buffer = 20 * _Point; // Small buffer beyond structure
+   double atr = GetATR(atrPeriod);
+   double buffer = MathMax(50 * _Point, atr * 0.3); // Dynamic buffer based on ATR
    
    if(sig.direction == "BUY")
    {
-      // Place SL below neckline or support
-      sl = sig.neckline - buffer;
+      // Place SL below neckline or support with sufficient distance
+      sl = MathMin(sig.neckline - buffer, entryPrice - minSLpoints * _Point);
    }
    else // SELL
    {
-      // Place SL above neckline or resistance
-      sl = sig.neckline + buffer;
+      // Place SL above neckline or resistance with sufficient distance
+      sl = MathMax(sig.neckline + buffer, entryPrice + minSLpoints * _Point);
    }
    
    return sl;
