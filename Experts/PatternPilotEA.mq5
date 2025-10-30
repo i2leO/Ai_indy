@@ -22,19 +22,20 @@ input ENUM_TIMEFRAMES TF_HTF  = PERIOD_H1;       // Higher Timeframe for Bias
 //+------------------------------------------------------------------+
 input group "=== Pivot / Detection ==="
 input int pivotLeft = 3;                          // Pivot Left Window
-input int pivotRight = 3;                         // Pivot Right Window
+input int pivotRight = 2;                         // Pivot Right Window (ลดลง = เร็วขึ้น)
 input int minSpanBars = 10;                       // Minimum Span Between Pivots
-input int lookaheadBars = 30;                     // Lookahead Bars for Breakout
-input double levelTolerance = 0.005;              // Level Tolerance (0.5%)
-input double shoulderTolerance = 0.015;           // Shoulder Tolerance (1.5%)
+input int lookaheadBars = 15;                     // Lookahead Bars for Breakout (ลดลง)
+input double levelTolerance = 0.008;              // Level Tolerance (0.8% - ผ่อนปรน)
+input double shoulderTolerance = 0.020;           // Shoulder Tolerance (2% - ผ่อนปรน)
 input int triMinTouches = 2;                      // Triangle Min Touches Per Side
 input int triWindowBars = 60;                     // Triangle Window Bars
+input bool useAggressiveEntry = true;             // Use Aggressive Entry (wick breakout)
 
 //+------------------------------------------------------------------+
 //| Input Parameters - Filters                                        |
 //+------------------------------------------------------------------+
 input group "=== Filters ==="
-input bool useHTFBias = true;                     // Use HTF Bias Filter
+input bool useHTFBias = false;                    // Use HTF Bias Filter (ปิดชั่วคราว)
 input bool useATRFilter = true;                   // Use ATR Regime Filter
 input int atrPeriod = 14;                         // ATR Period
 input double atrMin = 0.0;                        // ATR Min (points)
@@ -165,12 +166,15 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTick()
 {
-   // Check for new bar
+   // Check for new bar (allow intra-bar entries if aggressive mode)
    datetime currentBarTime = iTime(g_symbol, TF_Exec, 0);
-   if(currentBarTime == g_lastBarTime)
-      return;
-   
-   g_lastBarTime = currentBarTime;
+   if(!useAggressiveEntry)
+   {
+      if(currentBarTime == g_lastBarTime)
+         return;
+      
+      g_lastBarTime = currentBarTime;
+   }
    
    // Update dashboard
    UpdateDashboard();
@@ -299,14 +303,24 @@ bool FindHeadAndShoulders(PatternSignal &out)
       double neckline = FindNeckline(lsIdx, rsIdx, false);
       if(neckline == 0.0) continue;
       
-      // Check for breakout
+      // Check for breakout (aggressive: use low instead of close)
       int breakIdx = -1;
       for(int j = rsIdx + 1; j <= rsIdx + lookaheadBars; j++)
       {
          if(j >= Bars(g_symbol, TF_Exec)) break;
          
-         double close = iClose(g_symbol, TF_Exec, Bars(g_symbol, TF_Exec) - j - 1);
-         if(close < neckline)
+         int shift = Bars(g_symbol, TF_Exec) - j - 1;
+         double close = iClose(g_symbol, TF_Exec, shift);
+         double low = iLow(g_symbol, TF_Exec, shift);
+         
+         // Aggressive: wick touch = breakout
+         if(useAggressiveEntry && low < neckline)
+         {
+            breakIdx = j;
+            break;
+         }
+         // Conservative: close below
+         else if(!useAggressiveEntry && close < neckline)
          {
             breakIdx = j;
             break;
@@ -382,14 +396,24 @@ bool FindInverseHeadAndShoulders(PatternSignal &out)
       double neckline = FindNeckline(lsIdx, rsIdx, true);
       if(neckline == 0.0) continue;
       
-      // Check for breakout
+      // Check for breakout (aggressive: use high instead of close)
       int breakIdx = -1;
       for(int j = rsIdx + 1; j <= rsIdx + lookaheadBars; j++)
       {
          if(j >= Bars(g_symbol, TF_Exec)) break;
          
-         double close = iClose(g_symbol, TF_Exec, Bars(g_symbol, TF_Exec) - j - 1);
-         if(close > neckline)
+         int shift = Bars(g_symbol, TF_Exec) - j - 1;
+         double close = iClose(g_symbol, TF_Exec, shift);
+         double high = iHigh(g_symbol, TF_Exec, shift);
+         
+         // Aggressive: wick touch = breakout
+         if(useAggressiveEntry && high > neckline)
+         {
+            breakIdx = j;
+            break;
+         }
+         // Conservative: close above
+         else if(!useAggressiveEntry && close > neckline)
          {
             breakIdx = j;
             break;
@@ -478,23 +502,46 @@ bool FindDoubleTopBottom(PatternSignal &out, bool isTop)
       
       if(neckline == 0.0 || neckline == DBL_MAX) continue;
       
-      // Check for breakout
+      // Check for breakout (aggressive mode)
       int breakIdx = -1;
       for(int j = idx2 + 1; j <= idx2 + lookaheadBars; j++)
       {
          if(j >= Bars(g_symbol, TF_Exec)) break;
          
-         double close = iClose(g_symbol, TF_Exec, Bars(g_symbol, TF_Exec) - j - 1);
+         int shift = Bars(g_symbol, TF_Exec) - j - 1;
+         double close = iClose(g_symbol, TF_Exec, shift);
+         double low = iLow(g_symbol, TF_Exec, shift);
+         double high = iHigh(g_symbol, TF_Exec, shift);
          
-         if(isTop && close < neckline)
+         if(isTop)
          {
-            breakIdx = j;
-            break;
+            // Aggressive: wick touch
+            if(useAggressiveEntry && low < neckline)
+            {
+               breakIdx = j;
+               break;
+            }
+            // Conservative: close below
+            else if(!useAggressiveEntry && close < neckline)
+            {
+               breakIdx = j;
+               break;
+            }
          }
-         else if(!isTop && close > neckline)
+         else
          {
-            breakIdx = j;
-            break;
+            // Aggressive: wick touch
+            if(useAggressiveEntry && high > neckline)
+            {
+               breakIdx = j;
+               break;
+            }
+            // Conservative: close above
+            else if(!useAggressiveEntry && close > neckline)
+            {
+               breakIdx = j;
+               break;
+            }
          }
       }
       
