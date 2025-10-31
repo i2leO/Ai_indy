@@ -21,24 +21,24 @@ input ENUM_TIMEFRAMES TF_HTF  = PERIOD_H1;       // Higher Timeframe for Bias
 //| Input Parameters - Pivot & Detection                              |
 //+------------------------------------------------------------------+
 input group "=== Pivot / Detection ==="
-input int pivotLeft = 3;                          // Pivot Left Window
-input int pivotRight = 2;                         // Pivot Right Window (ลดลง = เร็วขึ้น)
-input int minSpanBars = 15;                       // Minimum Span Between Pivots (เพิ่ม quality)
-input int lookaheadBars = 10;                     // Lookahead Bars for Breakout (ลดลงอีก)
-input double levelTolerance = 0.006;              // Level Tolerance (0.6% - เข้มงวดขึ้น)
-input double shoulderTolerance = 0.015;           // Shoulder Tolerance (1.5% - เข้มงวดขึ้น)
-input int triMinTouches = 3;                      // Triangle Min Touches Per Side (เพิ่ม)
-input int triWindowBars = 60;                     // Triangle Window Bars
-input bool useAggressiveEntry = true;             // Use Aggressive Entry (wick breakout)
+input int pivotLeft = 3;                          // Pivot Left Window (BALANCED)
+input int pivotRight = 3;                         // Pivot Right Window (เพิ่ม = ยืนยันมากขึ้น)
+input int minSpanBars = 12;                       // Minimum Span Between Pivots (BALANCED)
+input int lookaheadBars = 8;                      // Lookahead Bars for Breakout (BALANCED)
+input double levelTolerance = 0.007;              // Level Tolerance (0.7% - STRICT)
+input double shoulderTolerance = 0.018;           // Shoulder Tolerance (1.8% - STRICT)
+input int triMinTouches = 3;                      // Triangle Min Touches Per Side (เข้มงวด)
+input int triWindowBars = 55;                     // Triangle Window Bars
+input bool useAggressiveEntry = false;            // Use Conservative Entry (close breakout)
 
 //+------------------------------------------------------------------+
 //| Input Parameters - Filters                                        |
 //+------------------------------------------------------------------+
 input group "=== Filters ==="
-input bool useHTFBias = true;                     // Use HTF Bias Filter (เปิด - เทรดตาม trend)
-input bool useATRFilter = true;                   // Use ATR Regime Filter
+input bool useHTFBias = true;                     // Use HTF Bias Filter (เปิด - CRITICAL!)
+input bool useATRFilter = true;                   // Use ATR Regime Filter (เปิด - CRITICAL!)
 input int atrPeriod = 14;                         // ATR Period
-input double atrMin = 200.0;                      // ATR Min (points) - กรอง low volatility
+input double atrMin = 150.0;                      // ATR Min (points) - MUST > 0 for Gold!
 input double atrMax = 100000.0;                   // ATR Max (points)
 input bool enableSessionFilter = false;           // Enable Session Filter
 input int sessionStart = 700;                     // Session Start (HHMM)
@@ -50,13 +50,13 @@ input int obFvgMaxDistancePoints = 300;           // OB/FVG Max Distance (points
 //| Input Parameters - Risk & Trade Management                        |
 //+------------------------------------------------------------------+
 input group "=== Risk / Trade ==="
-input double riskPercent = 0.8;                   // Risk Percent Per Trade (ลด risk)
-input int minSLpoints = 400;                      // Minimum SL (points) - กว้างขึ้น
-input double rrTarget = 2.2;                      // Risk/Reward Target (เพิ่ม RR)
-input double partialTP1RR = 1.2;                  // Partial TP1 RR Level (รอให้ไกลขึ้น)
-input double partialTP1ClosePercent = 40.0;       // Partial TP1 Close % (ปิดน้อยลง)
-input bool enableTrailing = false;                // Enable ATR Trailing
-input double atrMult = 2.0;                       // ATR Multiplier for Trailing
+input double riskPercent = 1.0;                   // Risk Percent Per Trade (MAX 2%!)
+input int minSLpoints = 350;                      // Minimum SL (points) - 350-400 optimal
+input double rrTarget = 2.0;                      // Risk/Reward Target (2.0-2.5 realistic)
+input double partialTP1RR = 1.0;                  // Partial TP1 RR Level (lock profit early!)
+input double partialTP1ClosePercent = 50.0;       // Partial TP1 Close % (50/50)
+input bool enableTrailing = true;                 // Enable ATR Trailing (เปิด!)
+input double atrMult = 2.0;                       // ATR Multiplier for Trailing (2.0-3.0 optimal)
 
 //+------------------------------------------------------------------+
 //| Input Parameters - Miscellaneous                                  |
@@ -108,7 +108,7 @@ string g_symbol;
 int g_lastPatternBreakIndex = -1;
 datetime g_lastBarTime = 0;
 datetime g_lastTradeTime = 0;               // Track last trade time
-int g_tradeCooldownBars = 10;               // Minimum bars between trades (เพิ่มเป็น 10)
+int g_tradeCooldownBars = 8;                // Minimum bars between trades (BALANCED = 2 ชม.)
 bool g_partialTaken = false;
 bool g_beMoveDone = false;
 
@@ -1271,7 +1271,7 @@ void ManageOpenPositions()
          ClosePartialPosition(ticket, partialTP1ClosePercent);
          g_partialTaken = true;
          
-         // Move to breakeven
+         // Move to breakeven IMMEDIATELY after partial
          if(!g_beMoveDone)
          {
             MoveToBreakeven(ticket);
@@ -1279,8 +1279,8 @@ void ManageOpenPositions()
          }
       }
       
-      // ATR trailing stop
-      if(enableTrailing && g_beMoveDone)
+      // ATR trailing stop - START AFTER BREAKEVEN
+      if(enableTrailing && g_beMoveDone && rrCurrent >= 1.0)  // Trail หลัง BE และกำไร 1.0R
       {
          TrailStopATR(ticket);
       }
@@ -1344,11 +1344,13 @@ void MoveToBreakeven(ulong ticket)
    if(isBuy && currentSL >= openPrice) return;
    if(!isBuy && currentSL <= openPrice) return;
    
-   double newSL = openPrice;
+   // Move to BE + 20 points (รับประกันกำไรขั้นต่ำ)
+   double buffer = 20 * _Point;
+   double newSL = isBuy ? openPrice + buffer : openPrice - buffer;
    ModifyPosition(ticket, newSL, PositionGetDouble(POSITION_TP));
    
    if(Debug)
-      Print("Moved to breakeven for ticket: ", ticket);
+      Print("Moved to breakeven+20pts for ticket: ", ticket);
 }
 
 //+------------------------------------------------------------------+
