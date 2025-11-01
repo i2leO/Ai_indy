@@ -282,6 +282,9 @@ void OnTick()
    // Manage locked hedges (close when profitable)
    ManageLockedHedges();
    
+   // ✅ จัดการ SL สำหรับ hedge orders (ออเดอร์บวก → มี SL, ออเดอร์ลบ → ไม่มี SL)
+   ManageHedgeSL();
+   
    // Smart Hold Management (close only when swing reversal + profit)
    if(enableSmartHold)
       SmartHoldManagement();
@@ -1433,14 +1436,35 @@ void ManagePortfolioHedge()
    
    double netLots = totalBuyLots - totalSellLots;
    
+   // ✅ นับ hedge orders ที่มีอยู่จริง (ไม่ใช่แค่เช็ค isActive)
+   double existingBuyHedgeLots = 0;
+   double existingSellHedgeLots = 0;
+   
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      if(PositionGetTicket(i) <= 0) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Magic) continue;
+      if(PositionGetString(POSITION_SYMBOL) != g_symbol) continue;
+      
+      string comment = PositionGetString(POSITION_COMMENT);
+      if(StringFind(comment, "PORTFOLIO_HEDGE") >= 0)
+      {
+         double lots = PositionGetDouble(POSITION_VOLUME);
+         if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
+            existingBuyHedgeLots += lots;
+         else
+            existingSellHedgeLots += lots;
+      }
+   }
+   
    // BUY dominant (more BUY than SELL)
    if(netLots > g_minLot)
    {
       // ปิด hedge ฝั่ง BUY ถ้ามี (เพราะตอนนี้ BUY dominant แล้ว)
-      if(g_buyHedge.isActive)
+      if(existingBuyHedgeLots > 0)
       {
          // ปิดได้ถ้ามีกำไรเท่านั้น
-         if(GetHedgeProfit(g_buyHedge.hedgeTicket) >= 0)
+         if(g_buyHedge.isActive && GetHedgeProfit(g_buyHedge.hedgeTicket) >= 0)
          {
             ClosePortfolioHedge(g_buyHedge);
             if(Debug) Print("✅ Close BUY hedge: Profitable");
@@ -1453,41 +1477,47 @@ void ManagePortfolioHedge()
          // ตรวจสอบ hedge ปัจจุบันเพียงพอหรือไม่
          double requiredHedgeLots = netLots * hedgeLotMultiplier;
          
-         if(!g_sellHedge.isActive)
+         // ✅ เช็คจาก hedge ที่มีอยู่จริง ไม่ใช่แค่ isActive
+         if(existingSellHedgeLots < g_minLot)
          {
-            // เปิด hedge ใหม่
+            // ไม่มี hedge เลย → เปิดใหม่
             OpenPortfolioHedge(ORDER_TYPE_SELL, netLots);
             if(Debug) Print("🛡️ Hedge: BUY loss=", maxBuyLoss, "pts -> Opening SELL hedge ", requiredHedgeLots, " lots");
          }
-         else
+         else if(existingSellHedgeLots < requiredHedgeLots - g_minLot)
          {
-            // ปรับ hedge ถ้า lots ไม่พอ (เพิ่มออเดอร์มา)
-            if(g_sellHedge.hedgeLots < requiredHedgeLots - g_minLot)
+            // มี hedge แต่ไม่พอ → เพิ่ม
+            double additionalLots = requiredHedgeLots - existingSellHedgeLots;
+            additionalLots = MathFloor(additionalLots / g_lotStep) * g_lotStep;
+            if(additionalLots >= g_minLot)
             {
-               double additionalLots = requiredHedgeLots - g_sellHedge.hedgeLots;
-               additionalLots = MathFloor(additionalLots / g_lotStep) * g_lotStep;
-               if(additionalLots >= g_minLot)
-               {
-                  AddToPortfolioHedge(ORDER_TYPE_SELL, additionalLots);
-                  if(Debug) Print("🛡️ Add SELL hedge: +", additionalLots, " lots (total now ", g_sellHedge.hedgeLots, ")");
-               }
+               AddToPortfolioHedge(ORDER_TYPE_SELL, additionalLots);
+               if(Debug) Print("🛡️ Add SELL hedge: +", additionalLots, " lots (current total: ", existingSellHedgeLots, " + new = ", existingSellHedgeLots + additionalLots, ")");
             }
-         }
-      }
-      else if(g_sellHedge.isActive && maxBuyLoss < hedgeTriggerPoints * 0.3)
-      {
-         double hedgeProfit = GetHedgeProfit(g_sellHedge.hedgeTicket);
-         
-         // ปิด hedge ได้เฉพาะเมื่อ: hedge กำไร + loss ลดลงมาก
-         if(hedgeProfit >= minProfitToClose && maxBuyLoss < hedgeTriggerPoints * 0.1)
-         {
-            ClosePortfolioHedge(g_sellHedge);
-            if(Debug) Print("✅ Close SELL hedge: Loss minimal, Hedge profit=$", hedgeProfit);
          }
          else if(Debug)
          {
-            Print("⏳ Keep SELL hedge: Hedge P/L=$", hedgeProfit, 
-                  ", BUY Loss=", maxBuyLoss, "pts (protect until swing reversal)");
+            Print("✅ SELL hedge sufficient: ", existingSellHedgeLots, " lots (need ", requiredHedgeLots, ")");
+         }
+      }
+      else if(existingSellHedgeLots > 0 && maxBuyLoss < hedgeTriggerPoints * 0.3)
+      {
+         // Loss ลดลงมาก → พิจารณาปิด hedge
+         if(g_sellHedge.isActive)
+         {
+            double hedgeProfit = GetHedgeProfit(g_sellHedge.hedgeTicket);
+            
+            // ปิด hedge ได้เฉพาะเมื่อ: hedge กำไร + loss ลดลงมาก
+            if(hedgeProfit >= minProfitToClose && maxBuyLoss < hedgeTriggerPoints * 0.1)
+            {
+               ClosePortfolioHedge(g_sellHedge);
+               if(Debug) Print("✅ Close SELL hedge: Loss minimal, Hedge profit=$", hedgeProfit);
+            }
+            else if(Debug)
+            {
+               Print("⏳ Keep SELL hedge: Hedge P/L=$", hedgeProfit, 
+                     ", BUY Loss=", maxBuyLoss, "pts (protect until swing reversal)");
+            }
          }
       }
    }
@@ -1495,9 +1525,9 @@ void ManagePortfolioHedge()
    else if(netLots < -g_minLot)
    {
       // ปิด hedge ฝั่ง SELL ถ้ามี
-      if(g_sellHedge.isActive)
+      if(existingSellHedgeLots > 0)
       {
-         if(GetHedgeProfit(g_sellHedge.hedgeTicket) >= 0)
+         if(g_sellHedge.isActive && GetHedgeProfit(g_sellHedge.hedgeTicket) >= 0)
          {
             ClosePortfolioHedge(g_sellHedge);
             if(Debug) Print("✅ Close SELL hedge: Profitable");
@@ -1509,38 +1539,46 @@ void ManagePortfolioHedge()
       {
          double requiredHedgeLots = MathAbs(netLots) * hedgeLotMultiplier;
          
-         if(!g_buyHedge.isActive)
+         // ✅ เช็คจาก hedge ที่มีอยู่จริง
+         if(existingBuyHedgeLots < g_minLot)
          {
+            // ไม่มี hedge → เปิดใหม่
             OpenPortfolioHedge(ORDER_TYPE_BUY, MathAbs(netLots));
             if(Debug) Print("🛡️ Hedge: SELL loss=", maxSellLoss, "pts -> Opening BUY hedge ", requiredHedgeLots, " lots");
          }
-         else
+         else if(existingBuyHedgeLots < requiredHedgeLots - g_minLot)
          {
-            if(g_buyHedge.hedgeLots < requiredHedgeLots - g_minLot)
+            // มี hedge แต่ไม่พอ → เพิ่ม
+            double additionalLots = requiredHedgeLots - existingBuyHedgeLots;
+            additionalLots = MathFloor(additionalLots / g_lotStep) * g_lotStep;
+            if(additionalLots >= g_minLot)
             {
-               double additionalLots = requiredHedgeLots - g_buyHedge.hedgeLots;
-               additionalLots = MathFloor(additionalLots / g_lotStep) * g_lotStep;
-               if(additionalLots >= g_minLot)
-               {
-                  AddToPortfolioHedge(ORDER_TYPE_BUY, additionalLots);
-                  if(Debug) Print("🛡️ Add BUY hedge: +", additionalLots, " lots (total now ", g_buyHedge.hedgeLots, ")");
-               }
+               AddToPortfolioHedge(ORDER_TYPE_BUY, additionalLots);
+               if(Debug) Print("🛡️ Add BUY hedge: +", additionalLots, " lots (current total: ", existingBuyHedgeLots, " + new = ", existingBuyHedgeLots + additionalLots, ")");
             }
-         }
-      }
-      else if(g_buyHedge.isActive && maxSellLoss < hedgeTriggerPoints * 0.3)
-      {
-         double hedgeProfit = GetHedgeProfit(g_buyHedge.hedgeTicket);
-         
-         if(hedgeProfit >= minProfitToClose && maxSellLoss < hedgeTriggerPoints * 0.1)
-         {
-            ClosePortfolioHedge(g_buyHedge);
-            if(Debug) Print("✅ Close BUY hedge: Loss minimal, Hedge profit=$", hedgeProfit);
          }
          else if(Debug)
          {
-            Print("⏳ Keep BUY hedge: Hedge P/L=$", hedgeProfit,
-                  ", SELL Loss=", maxSellLoss, "pts (protect until swing reversal)");
+            Print("✅ BUY hedge sufficient: ", existingBuyHedgeLots, " lots (need ", requiredHedgeLots, ")");
+         }
+      }
+      else if(existingBuyHedgeLots > 0 && maxSellLoss < hedgeTriggerPoints * 0.3)
+      {
+         // Loss ลดลงมาก → พิจารณาปิด hedge
+         if(g_buyHedge.isActive)
+         {
+            double hedgeProfit = GetHedgeProfit(g_buyHedge.hedgeTicket);
+            
+            if(hedgeProfit >= minProfitToClose && maxSellLoss < hedgeTriggerPoints * 0.1)
+            {
+               ClosePortfolioHedge(g_buyHedge);
+               if(Debug) Print("✅ Close BUY hedge: Loss minimal, Hedge profit=$", hedgeProfit);
+            }
+            else if(Debug)
+            {
+               Print("⏳ Keep BUY hedge: Hedge P/L=$", hedgeProfit,
+                     ", SELL Loss=", maxSellLoss, "pts (protect until swing reversal)");
+            }
          }
       }
    }
@@ -1548,7 +1586,7 @@ void ManagePortfolioHedge()
    else
    {
       // ปิด hedge เฉพาะเมื่อกำไรมากพอ
-      if(g_buyHedge.isActive)
+      if(existingBuyHedgeLots > 0 && g_buyHedge.isActive)
       {
          double hedgeProfit = GetHedgeProfit(g_buyHedge.hedgeTicket);
          if(hedgeProfit >= minProfitToClose)
@@ -1557,7 +1595,7 @@ void ManagePortfolioHedge()
             if(Debug) Print("✅ Close BUY hedge: Balanced, profit=$", hedgeProfit);
          }
       }
-      if(g_sellHedge.isActive)
+      if(existingSellHedgeLots > 0 && g_sellHedge.isActive)
       {
          double hedgeProfit = GetHedgeProfit(g_sellHedge.hedgeTicket);
          if(hedgeProfit >= minProfitToClose)
@@ -1812,26 +1850,38 @@ void CheckSwingAndCleanupWrongSide()
       LockProfitOrder(lowestBuyTicket, lowestBuyPrice, true, "BEST_BUY");
    }
    
-   // 3. Hedge ออเดอร์ผิดทาง (ไม่ปิด)
+   // 3. Hedge ออเดอร์ผิดทาง (เฉพาะที่ขาดทุนมากพอ)
+   if(!enableHedge) return; // ✅ เช็คว่าเปิด hedge หรือไม่
+   
    for(int i = 0; i < ArraySize(allOrders); i++)
    {
+      // ข้ามออเดอร์ที่กำไร (ไม่ต้อง hedge)
+      if(allOrders[i].profit >= 0) continue;
+      
       bool isWrongSide = false;
       string reason = "";
       
-      // SELL ต่ำกว่า Swing Low = ผิดทาง
-      if(!allOrders[i].isBuy && allOrders[i].openPrice < recentSwingLow * 1.002)
+      // SELL ต่ำกว่า Swing Low = ผิดทาง (ขายต่ำแล้วราคาลงต่อ)
+      if(!allOrders[i].isBuy && allOrders[i].openPrice < recentSwingLow * 1.005)
       {
          isWrongSide = true;
-         reason = "SELL below swing";
+         reason = "SELL below SwingLow";
          HedgeWrongSideOrder(allOrders[i].ticket, allOrders[i].lots, true, reason);
       }
       
-      // BUY สูงกว่า Swing High = ผิดทาง
-      if(allOrders[i].isBuy && allOrders[i].openPrice > recentSwingHigh * 0.998)
+      // BUY สูงกว่า Swing High = ผิดทาง (ซื้อสูงแล้วราคาขึ้นต่อ)
+      if(allOrders[i].isBuy && allOrders[i].openPrice > recentSwingHigh * 0.995)
       {
          isWrongSide = true;
-         reason = "BUY above swing";
+         reason = "BUY above SwingHigh";
          HedgeWrongSideOrder(allOrders[i].ticket, allOrders[i].lots, false, reason);
+      }
+      
+      if(isWrongSide && Debug)
+      {
+         Print("🔍 Wrong-side detected: ", reason, 
+               " | Ticket=", allOrders[i].ticket,
+               " | Loss=$", allOrders[i].profit);
       }
    }
 }
@@ -1917,22 +1967,48 @@ void HedgeWrongSideOrder(ulong ticket, double lots, bool needBuyHedge, string re
    
    double profit = PositionGetDouble(POSITION_PROFIT);
    double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+   double currentPrice = PositionGetDouble(POSITION_PRICE_CURRENT);
    
-   // เปิด hedge ตรงข้าม
+   // ✅ เช็คว่าควร hedge หรือไม่ (ต้อง loss มากพอ)
+   double hedgeTriggerPoints = slPoints * hedgeTriggerFibo; // เช่น 300 * 0.236 = 70.8 pips
+   double lossPoints = 0;
+   
+   if(needBuyHedge)
+   {
+      // SELL ผิดทาง (ขายต่ำแล้วราคาลงต่อ)
+      lossPoints = (openPrice - currentPrice) / g_point;
+   }
+   else
+   {
+      // BUY ผิดทาง (ซื้อสูงแล้วราคาขึ้นต่อ)
+      lossPoints = (currentPrice - openPrice) / g_point;
+   }
+   
+   // ถ้า loss ไม่ถึง trigger point ยังไม่ hedge
+   if(lossPoints < hedgeTriggerPoints)
+   {
+      if(Debug) Print("⏳ Not hedge yet: ", reason, " | Loss=", lossPoints, "pts (need ", hedgeTriggerPoints, "pts)");
+      return;
+   }
+   
+   // เปิด hedge ตรงข้าม พร้อม SL
    bool success = false;
    string comment = "HEDGE_WRONG_" + DoubleToString(ticket, 0);
+   double hedgeSL = 0;
    
    if(needBuyHedge)
    {
       // SELL ผิดทาง → BUY hedge
       double buyPrice = SymbolInfoDouble(g_symbol, SYMBOL_ASK);
-      success = trade.Buy(lots, g_symbol, buyPrice, 0, 0, comment);
+      hedgeSL = buyPrice - slPoints * g_point; // ✅ เพิ่ม SL
+      success = trade.Buy(lots, g_symbol, buyPrice, hedgeSL, 0, comment);
    }
    else
    {
       // BUY ผิดทาง → SELL hedge
       double sellPrice = SymbolInfoDouble(g_symbol, SYMBOL_BID);
-      success = trade.Sell(lots, g_symbol, sellPrice, 0, 0, comment);
+      hedgeSL = sellPrice + slPoints * g_point; // ✅ เพิ่ม SL
+      success = trade.Sell(lots, g_symbol, sellPrice, hedgeSL, 0, comment);
    }
    
    if(success)
@@ -1947,10 +2023,83 @@ void HedgeWrongSideOrder(ulong ticket, double lots, bool needBuyHedge, string re
       g_wrongSideHedges[size].lockTime = TimeCurrent();
       g_wrongSideHedges[size].lockPrice = openPrice;
       
-      if(Debug) Print("🛡️ HEDGE WRONG-SIDE: @", openPrice,
-                     " | Loss=$", DoubleToString(profit, 2),
-                     " | ", reason,
-                     " | Hedge opened (loss locked, wait for reversal)");
+      if(Debug) Print("🛡️ HEDGE WRONG-SIDE: ", reason, 
+                     " | @", openPrice,
+                     " | Loss=$", DoubleToString(profit, 2), " (", lossPoints, "pts)",
+                     " | Hedge SL=", hedgeSL,
+                     " | Hedge opened to lock loss");
+   }
+   else if(Debug)
+   {
+      Print("❌ Failed to hedge wrong-side order: ", reason);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Manage Hedge SL - ออเดอร์บวก → มี SL, ออเดอร์ลบ → ไม่มี SL      |
+//+------------------------------------------------------------------+
+void ManageHedgeSL()
+{
+   // วนลูปทุก hedge orders (PORTFOLIO_HEDGE, LOCK_, HEDGE_WRONG_)
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      if(PositionGetTicket(i) <= 0) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Magic) continue;
+      if(PositionGetString(POSITION_SYMBOL) != g_symbol) continue;
+      
+      string comment = PositionGetString(POSITION_COMMENT);
+      
+      // เช็คว่าเป็น hedge order หรือไม่
+      bool isHedgeOrder = (StringFind(comment, "PORTFOLIO_HEDGE") >= 0 ||
+                          StringFind(comment, "LOCK_") >= 0 ||
+                          StringFind(comment, "HEDGE_WRONG") >= 0);
+      
+      if(!isHedgeOrder) continue;
+      
+      ulong ticket = PositionGetInteger(POSITION_TICKET);
+      double profit = PositionGetDouble(POSITION_PROFIT);
+      double currentSL = PositionGetDouble(POSITION_SL);
+      double currentTP = PositionGetDouble(POSITION_TP);
+      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      
+      // ✅ ออเดอร์บวก (กำไร) → ต้องมี SL
+      if(profit > 0)
+      {
+         double newSL = 0;
+         
+         if(type == POSITION_TYPE_BUY)
+         {
+            // BUY กำไร → SL ต่ำกว่า entry
+            newSL = openPrice - slPoints * g_point;
+         }
+         else
+         {
+            // SELL กำไร → SL สูงกว่า entry
+            newSL = openPrice + slPoints * g_point;
+         }
+         
+         // ถ้ายังไม่มี SL หรือ SL ไม่ตรง → ปรับ SL
+         if(currentSL == 0 || MathAbs(currentSL - newSL) > 10 * g_point)
+         {
+            if(trade.PositionModify(ticket, newSL, currentTP))
+            {
+               if(Debug) Print("✅ Set SL for profitable hedge: ", comment, 
+                              " | Profit=$", profit, 
+                              " | SL=", newSL);
+            }
+         }
+      }
+      // ✅ ออเดอร์ลบ (ขาดทุน) → ลบ SL ออก
+      else if(profit <= 0 && currentSL != 0)
+      {
+         if(trade.PositionModify(ticket, 0, currentTP))
+         {
+            if(Debug) Print("❌ Remove SL from losing hedge: ", comment, 
+                           " | Loss=$", profit,
+                           " | Let it recover");
+         }
+      }
    }
 }
 
