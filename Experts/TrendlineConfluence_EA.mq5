@@ -21,8 +21,8 @@ input ENUM_TIMEFRAMES TF_Exec = PERIOD_H1;       // Execution Timeframe
 //+------------------------------------------------------------------+
 input group "=== Trendline Detection ==="
 input int swingBars = 20;                         // Swing Detection Bars (Higher High/Lower Low)
-input int minTouches = 3;                         // Min Touches for Valid Trendline
-input double touchTolerance = 0.002;              // Touch Tolerance (0.2% = 20 pips on XAUUSD)
+input int minTouches = 2;                         // Min Touches for Valid Trendline (2=easier entry)
+input double touchTolerance = 0.005;              // Touch Tolerance (0.5% = 50 pips on XAUUSD)
 input int trendlineLength = 100;                  // Trendline Lookback Bars
 input int maxTrendlines = 20;                     // Max Trendlines to Track
 
@@ -30,11 +30,25 @@ input int maxTrendlines = 20;                     // Max Trendlines to Track
 //| Input Parameters - Entry Logic                                    |
 //+------------------------------------------------------------------+
 input group "=== Entry Logic ==="
-input bool requireBounce = true;                  // Require Bounce from Trendline
+input bool requireBounce = false;                 // Require Bounce from Trendline
 input int bounceConfirmBars = 2;                  // Bounce Confirmation Bars
-input bool requireBreakout = true;                // Require Breakout Confirmation
+input bool requireBreakout = false;               // Require Breakout Confirmation
 input int breakoutConfirmBars = 2;                // Breakout Confirmation Bars
 input double minConfluenceStrength = 2.0;         // Min Confluence (2+ lines within zone)
+input bool useSimpleEntry = true;                 // Use Simple Entry (Price near trendline)
+input bool useABCDPattern = true;                 // Use ABCD Pattern Entry
+
+//+------------------------------------------------------------------+
+//| Input Parameters - ABCD Pattern                                   |
+//+------------------------------------------------------------------+
+input group "=== ABCD Pattern Settings ==="
+input int abcdLookback = 100;                     // ABCD Pattern Lookback Bars
+input double bcRetrace_Min = 0.382;               // BC Retracement Min (38.2%)
+input double bcRetrace_Max = 0.886;               // BC Retracement Max (88.6%)
+input double cdExtension_Min = 1.13;              // CD Extension Min (113%)
+input double cdExtension_Max = 1.618;             // CD Extension Max (161.8%)
+input double abcdTolerance = 0.05;                // ABCD Validation Tolerance (5%)
+input bool requireABCDConfirmation = true;        // Require D Point Close Confirmation
 
 //+------------------------------------------------------------------+
 //| Input Parameters - Hedge Protection                               |
@@ -42,19 +56,21 @@ input double minConfluenceStrength = 2.0;         // Min Confluence (2+ lines wi
 input group "=== Hedge Protection ==="
 input bool enableHedge = true;                    // Enable Hedge Protection
 input double hedgeTriggerFibo = 0.236;            // Hedge Trigger (23.6%)
-input double hedgeLotMultiplier = 1.0;            // Hedge Lot Multiplier
+input double hedgeLotMultiplier = 1.0;            // Hedge Lot Multiplier (1.0 = 100% coverage)
+input bool enableSmartHold = true;                // Smart Hold Orders Until Swing Reversal
+input double minProfitToClose = 10.0;             // Min Profit to Close Order (USD)
 
 //+------------------------------------------------------------------+
 //| Input Parameters - Profit Management                              |
 //+------------------------------------------------------------------+
 input group "=== Profit Management ==="
 input bool useTrendlineTP = true;                 // Use Trendline as TP (true) or Fixed TP (false)
-input double fixedTP_Points = 500.0;              // Fixed TP Points (if not using trendline)
-input double tp1_Percent = 50.0;                  // TP1 Close % (at 50% to TP)
-input double tp2_Percent = 30.0;                  // TP2 Close % (at 80% to TP)
-input double tp3_Percent = 20.0;                  // TP3 Close % (at TP)
+input double fixedTP_Points = 5000.0;              // Fixed TP Points (if not using trendline)
+input double tp1_Percent = 5000.0;                  // TP1 Close % (at 50% to TP)
+input double tp2_Percent = 3000.0;                  // TP2 Close % (at 80% to TP)
+input double tp3_Percent = 2000.0;                  // TP3 Close % (at TP)
 input bool enableTrailingSL = true;               // Enable Trailing Stop
-input double trailingSL_Points = 200.0;           // Trailing Stop Points
+input double trailingSL_Points = 2000.0;           // Trailing Stop Points
 input bool enableSmartClose = true;               // Smart Close
 input double smartCloseProfit = 200.0;            // Smart Close Threshold (USD)
 input int maxOpenOrders = 3;                      // Max Open Orders
@@ -64,9 +80,9 @@ input int maxOpenOrders = 3;                      // Max Open Orders
 //+------------------------------------------------------------------+
 input group "=== Risk Management ==="
 input bool useFixedLot = true;                    // Use Fixed Lot
-input double fixedLot = 0.01;                     // Fixed Lot Size
+input double fixedLot = 0.1;                     // Fixed Lot Size
 input double riskPercent = 1.0;                   // Risk Percent (if auto lot)
-input double slPoints = 300.0;                    // SL Points (below support/above resistance)
+input double slPoints = 3000.0;                    // SL Points (below support/above resistance)
 input double maxLotSize = 1.0;                    // Max Lot Size
 
 //+------------------------------------------------------------------+
@@ -129,6 +145,26 @@ struct PortfolioHedge
 PortfolioHedge g_buyHedge;
 PortfolioHedge g_sellHedge;
 
+// ABCD Pattern Structure
+struct ABCDPattern
+{
+   datetime timeA;
+   double priceA;
+   datetime timeB;
+   double priceB;
+   datetime timeC;
+   double priceC;
+   datetime timeD;
+   double priceD;
+   bool isBullish;        // true = Bullish ABCD, false = Bearish ABCD
+   double bcRetracement;  // BC/AB ratio
+   double cdExtension;    // CD/BC ratio
+   bool isValid;
+   bool isCompleted;
+};
+
+ABCDPattern g_lastABCD;
+
 datetime g_lastBarTime = 0;
 datetime g_lastTradeTime = 0;
 
@@ -162,12 +198,20 @@ int OnInit()
    g_buyHedge.isActive = false;
    g_sellHedge.isActive = false;
    
+   g_lastABCD.isValid = false;
+   g_lastABCD.isCompleted = false;
+   
+   g_lockedBestBuy.isActive = false;
+   g_lockedBestSell.isActive = false;
+   ArrayResize(g_wrongSideHedges, 0);
+   
    Print("=================================================");
    Print("✅ Trendline Confluence EA initialized");
    Print("   Symbol: ", g_symbol);
    Print("   Timeframe: ", EnumToString(TF_Exec));
    Print("   Min Touches: ", minTouches);
    Print("   Confluence Strength: ", minConfluenceStrength);
+   if(useABCDPattern) Print("   📐 ABCD Pattern: ENABLED");
    Print("=================================================");
    
    return INIT_SUCCEEDED;
@@ -200,6 +244,10 @@ void OnTick()
       // Update trendlines
       UpdateTrendlines();
       
+      // Scan for ABCD Pattern
+      if(useABCDPattern)
+         ScanABCDPattern();
+      
       // Check for entry signals
       CheckForEntry();
    }
@@ -210,6 +258,16 @@ void OnTick()
    // Manage portfolio hedge
    if(enableHedge)
       ManagePortfolioHedge();
+   
+   // Check for new swings and lock profit / hedge wrong-side
+   CheckSwingAndCleanupWrongSide();
+   
+   // Manage locked hedges (close when profitable)
+   ManageLockedHedges();
+   
+   // Smart Hold Management (close only when swing reversal + profit)
+   if(enableSmartHold)
+      SmartHoldManagement();
 }
 
 //+------------------------------------------------------------------+
@@ -451,7 +509,8 @@ double GetTrendlinePrice(Trendline &line, datetime atTime)
 //+------------------------------------------------------------------+
 void CheckForEntry()
 {
-   if(ArraySize(g_trendlines) < 2) return;
+   // ถ้าใช้ Simple Entry ไม่ต้องมี trendline ก็ได้
+   if(!useSimpleEntry && ArraySize(g_trendlines) < 2) return;
    
    // Count open positions
    int buyCount = 0, sellCount = 0;
@@ -472,6 +531,24 @@ void CheckForEntry()
    
    if(buyCount + sellCount >= maxOpenOrders)
       return;
+   
+   // ลำดับความสำคัญ: ABCD Pattern > Simple Entry > Trendline Confluence
+   
+   // 1. Check ABCD Pattern first (most precise)
+   if(useABCDPattern)
+   {
+      CheckABCDEntry(buyCount, sellCount);
+      // ถ้า ABCD valid และยังไม่ complete, รอที่จุด D
+      if(g_lastABCD.isValid && !g_lastABCD.isCompleted)
+         return; // รอ ABCD complete ก่อน
+   }
+   
+   // 2. ถ้าใช้ Simple Entry Mode
+   if(useSimpleEntry)
+   {
+      SimpleEntry(buyCount, sellCount);
+      return;
+   }
    
    datetime currentTime = iTime(g_symbol, TF_Exec, 0);
    double currentPrice = iClose(g_symbol, TF_Exec, 0);
@@ -688,6 +765,350 @@ void CheckForEntry()
 }
 
 //+------------------------------------------------------------------+
+//| Scan for ABCD Pattern                                             |
+//+------------------------------------------------------------------+
+void ScanABCDPattern()
+{
+   // Reset previous pattern if completed
+   if(g_lastABCD.isCompleted)
+   {
+      g_lastABCD.isValid = false;
+      g_lastABCD.isCompleted = false;
+   }
+   
+   int swingCount = ArraySize(g_swings);
+   if(swingCount < 4) return;
+   
+   // สแกน pattern จาก swing points ล่าสุด (ย้อนหลัง 100 bars)
+   for(int i = swingCount - 1; i >= 3; i--)
+   {
+      // ลอง find Bullish ABCD: A=Low, B=High, C=Low, D=High
+      if(!g_swings[i].isHigh && i >= 3)
+      {
+         // Point A = Swing Low
+         SwingPoint pointA = g_swings[i];
+         
+         // Find Point B = Swing High after A
+         for(int j = i - 1; j >= 2; j--)
+         {
+            if(!g_swings[j].isHigh) continue;
+            if(g_swings[j].time <= pointA.time) continue;
+            if(g_swings[j].price <= pointA.price) continue;
+            
+            SwingPoint pointB = g_swings[j];
+            
+            // Find Point C = Swing Low after B (retracement)
+            for(int k = j - 1; k >= 1; k--)
+            {
+               if(g_swings[k].isHigh) continue;
+               if(g_swings[k].time <= pointB.time) continue;
+               if(g_swings[k].price >= pointB.price) continue;
+               if(g_swings[k].price <= pointA.price) continue;
+               
+               SwingPoint pointC = g_swings[k];
+               
+               // Calculate BC Retracement
+               double ab_Range = pointB.price - pointA.price;
+               double bc_Range = pointB.price - pointC.price;
+               double bc_Ratio = bc_Range / ab_Range;
+               
+               // Validate BC Retracement
+               if(bc_Ratio < bcRetrace_Min - abcdTolerance || 
+                  bc_Ratio > bcRetrace_Max + abcdTolerance)
+                  continue;
+               
+               // Find Point D = Swing High after C (extension)
+               for(int m = k - 1; m >= 0; m--)
+               {
+                  if(!g_swings[m].isHigh) continue;
+                  if(g_swings[m].time <= pointC.time) continue;
+                  if(g_swings[m].price <= pointC.price) continue;
+                  
+                  SwingPoint pointD = g_swings[m];
+                  
+                  // Calculate CD Extension
+                  double cd_Range = pointD.price - pointC.price;
+                  double cd_Ratio = cd_Range / bc_Range;
+                  
+                  // Validate CD Extension
+                  if(cd_Ratio < cdExtension_Min - abcdTolerance || 
+                     cd_Ratio > cdExtension_Max + abcdTolerance)
+                     continue;
+                  
+                  // ✅ Valid Bullish ABCD Pattern!
+                  if(Debug) Print("📐 Found Bullish ABCD: A=", pointA.price, " B=", pointB.price, 
+                                  " C=", pointC.price, " D=", pointD.price,
+                                  " | BC=", DoubleToString(bc_Ratio, 3), 
+                                  " CD=", DoubleToString(cd_Ratio, 3));
+                  
+                  g_lastABCD.timeA = pointA.time;
+                  g_lastABCD.priceA = pointA.price;
+                  g_lastABCD.timeB = pointB.time;
+                  g_lastABCD.priceB = pointB.price;
+                  g_lastABCD.timeC = pointC.time;
+                  g_lastABCD.priceC = pointC.price;
+                  g_lastABCD.timeD = pointD.time;
+                  g_lastABCD.priceD = pointD.price;
+                  g_lastABCD.isBullish = true;
+                  g_lastABCD.bcRetracement = bc_Ratio;
+                  g_lastABCD.cdExtension = cd_Ratio;
+                  g_lastABCD.isValid = true;
+                  g_lastABCD.isCompleted = false;
+                  
+                  return; // Found pattern, exit
+               }
+            }
+         }
+      }
+      
+      // ลอง find Bearish ABCD: A=High, B=Low, C=High, D=Low
+      if(g_swings[i].isHigh && i >= 3)
+      {
+         // Point A = Swing High
+         SwingPoint pointA = g_swings[i];
+         
+         // Find Point B = Swing Low after A
+         for(int j = i - 1; j >= 2; j--)
+         {
+            if(g_swings[j].isHigh) continue;
+            if(g_swings[j].time <= pointA.time) continue;
+            if(g_swings[j].price >= pointA.price) continue;
+            
+            SwingPoint pointB = g_swings[j];
+            
+            // Find Point C = Swing High after B (retracement)
+            for(int k = j - 1; k >= 1; k--)
+            {
+               if(!g_swings[k].isHigh) continue;
+               if(g_swings[k].time <= pointB.time) continue;
+               if(g_swings[k].price <= pointB.price) continue;
+               if(g_swings[k].price >= pointA.price) continue;
+               
+               SwingPoint pointC = g_swings[k];
+               
+               // Calculate BC Retracement
+               double ab_Range = pointA.price - pointB.price;
+               double bc_Range = pointC.price - pointB.price;
+               double bc_Ratio = bc_Range / ab_Range;
+               
+               // Validate BC Retracement
+               if(bc_Ratio < bcRetrace_Min - abcdTolerance || 
+                  bc_Ratio > bcRetrace_Max + abcdTolerance)
+                  continue;
+               
+               // Find Point D = Swing Low after C (extension)
+               for(int m = k - 1; m >= 0; m--)
+               {
+                  if(g_swings[m].isHigh) continue;
+                  if(g_swings[m].time <= pointC.time) continue;
+                  if(g_swings[m].price >= pointC.price) continue;
+                  
+                  SwingPoint pointD = g_swings[m];
+                  
+                  // Calculate CD Extension
+                  double cd_Range = pointC.price - pointD.price;
+                  double cd_Ratio = cd_Range / bc_Range;
+                  
+                  // Validate CD Extension
+                  if(cd_Ratio < cdExtension_Min - abcdTolerance || 
+                     cd_Ratio > cdExtension_Max + abcdTolerance)
+                     continue;
+                  
+                  // ✅ Valid Bearish ABCD Pattern!
+                  if(Debug) Print("📐 Found Bearish ABCD: A=", pointA.price, " B=", pointB.price, 
+                                  " C=", pointC.price, " D=", pointD.price,
+                                  " | BC=", DoubleToString(bc_Ratio, 3), 
+                                  " CD=", DoubleToString(cd_Ratio, 3));
+                  
+                  g_lastABCD.timeA = pointA.time;
+                  g_lastABCD.priceA = pointA.price;
+                  g_lastABCD.timeB = pointB.time;
+                  g_lastABCD.priceB = pointB.price;
+                  g_lastABCD.timeC = pointC.time;
+                  g_lastABCD.priceC = pointC.price;
+                  g_lastABCD.timeD = pointD.time;
+                  g_lastABCD.priceD = pointD.price;
+                  g_lastABCD.isBullish = false;
+                  g_lastABCD.bcRetracement = bc_Ratio;
+                  g_lastABCD.cdExtension = cd_Ratio;
+                  g_lastABCD.isValid = true;
+                  g_lastABCD.isCompleted = false;
+                  
+                  return; // Found pattern, exit
+               }
+            }
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Check ABCD Entry at Point D                                      |
+//+------------------------------------------------------------------+
+void CheckABCDEntry(int buyCount, int sellCount)
+{
+   if(!g_lastABCD.isValid || g_lastABCD.isCompleted) return;
+   
+   double currentPrice = iClose(g_symbol, TF_Exec, 0);
+   double ask = SymbolInfoDouble(g_symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(g_symbol, SYMBOL_BID);
+   
+   // Bullish ABCD: BUY at Point D
+   if(g_lastABCD.isBullish && EnableBuy && buyCount < maxOpenOrders)
+   {
+      // ตรวจสอบว่าราคาถึง Point D แล้ว
+      bool reachedD = false;
+      
+      if(requireABCDConfirmation)
+      {
+         // ต้อง close bar ที่ D หรือต่ำกว่า
+         double prevClose = iClose(g_symbol, TF_Exec, 1);
+         if(prevClose <= g_lastABCD.priceD * 1.002) // tolerance 0.2%
+            reachedD = true;
+      }
+      else
+      {
+         // เช็ค current price
+         if(currentPrice <= g_lastABCD.priceD * 1.002)
+            reachedD = true;
+      }
+      
+      if(reachedD)
+      {
+         double lots = CalculateLotSize();
+         if(lots > 0)
+         {
+            // SL below Point D
+            double sl = g_lastABCD.priceD - slPoints * g_point;
+            
+            // TP = Measured Move (CD distance from D)
+            double cd_Range = g_lastABCD.priceD - g_lastABCD.priceC;
+            double tp = g_lastABCD.priceD + cd_Range * 0.618; // 61.8% extension
+            
+            string comment = "ABCD_BUY@D_" + DoubleToString(g_lastABCD.priceD, _Digits);
+            
+            if(trade.Buy(lots, g_symbol, ask, sl, tp, comment))
+            {
+               if(Debug) Print("✅ ABCD BUY: Entry at D=", g_lastABCD.priceD, 
+                              " | BC=", DoubleToString(g_lastABCD.bcRetracement, 3),
+                              " | CD=", DoubleToString(g_lastABCD.cdExtension, 3),
+                              " | TP=", tp);
+               g_lastABCD.isCompleted = true;
+               g_lastTradeTime = TimeCurrent();
+            }
+         }
+      }
+   }
+   
+   // Bearish ABCD: SELL at Point D
+   if(!g_lastABCD.isBullish && EnableSell && sellCount < maxOpenOrders)
+   {
+      bool reachedD = false;
+      
+      if(requireABCDConfirmation)
+      {
+         double prevClose = iClose(g_symbol, TF_Exec, 1);
+         if(prevClose >= g_lastABCD.priceD * 0.998)
+            reachedD = true;
+      }
+      else
+      {
+         if(currentPrice >= g_lastABCD.priceD * 0.998)
+            reachedD = true;
+      }
+      
+      if(reachedD)
+      {
+         double lots = CalculateLotSize();
+         if(lots > 0)
+         {
+            // SL above Point D
+            double sl = g_lastABCD.priceD + slPoints * g_point;
+            
+            // TP = Measured Move
+            double cd_Range = g_lastABCD.priceC - g_lastABCD.priceD;
+            double tp = g_lastABCD.priceD - cd_Range * 0.618;
+            
+            string comment = "ABCD_SELL@D_" + DoubleToString(g_lastABCD.priceD, _Digits);
+            
+            if(trade.Sell(lots, g_symbol, bid, sl, tp, comment))
+            {
+               if(Debug) Print("✅ ABCD SELL: Entry at D=", g_lastABCD.priceD,
+                              " | BC=", DoubleToString(g_lastABCD.bcRetracement, 3),
+                              " | CD=", DoubleToString(g_lastABCD.cdExtension, 3),
+                              " | TP=", tp);
+               g_lastABCD.isCompleted = true;
+               g_lastTradeTime = TimeCurrent();
+            }
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Simple Entry - เข้าตามทิศทางราคา (Trend Following)              |
+//+------------------------------------------------------------------+
+void SimpleEntry(int buyCount, int sellCount)
+{
+   double currentPrice = iClose(g_symbol, TF_Exec, 0);
+   double ask = SymbolInfoDouble(g_symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(g_symbol, SYMBOL_BID);
+   
+   // คำนวณ Swing High/Low จาก recent bars
+   double recentHigh = 0;
+   double recentLow = 999999;
+   int lookback = 20;
+   
+   for(int i = 1; i <= lookback; i++)
+   {
+      double high = iHigh(g_symbol, TF_Exec, i);
+      double low = iLow(g_symbol, TF_Exec, i);
+      if(high > recentHigh) recentHigh = high;
+      if(low < recentLow) recentLow = low;
+   }
+   
+   double range = recentHigh - recentLow;
+   double upperZone = recentLow + range * 0.7;  // บน 70%
+   double lowerZone = recentLow + range * 0.3;  // ล่าง 30%
+   
+   // BUY Signal: ราคาอยู่โซนล่าง (oversold)
+   if(EnableBuy && buyCount < maxOpenOrders && currentPrice < lowerZone)
+   {
+      double lots = CalculateLotSize();
+      if(lots > 0)
+      {
+         double sl = recentLow - slPoints * g_point;
+         double tp = currentPrice + fixedTP_Points * g_point;
+         string comment = "SIMPLE_BUY@" + DoubleToString(currentPrice, _Digits);
+         
+         if(trade.Buy(lots, g_symbol, ask, sl, tp, comment))
+         {
+            if(Debug) Print("✅ SIMPLE BUY: Price in lower zone @", currentPrice, " (range: ", recentLow, "-", recentHigh, ")");
+            g_lastTradeTime = TimeCurrent();
+         }
+      }
+   }
+   
+   // SELL Signal: ราคาอยู่โซนบน (overbought)
+   if(EnableSell && sellCount < maxOpenOrders && currentPrice > upperZone)
+   {
+      double lots = CalculateLotSize();
+      if(lots > 0)
+      {
+         double sl = recentHigh + slPoints * g_point;
+         double tp = currentPrice - fixedTP_Points * g_point;
+         string comment = "SIMPLE_SELL@" + DoubleToString(currentPrice, _Digits);
+         
+         if(trade.Sell(lots, g_symbol, bid, sl, tp, comment))
+         {
+            if(Debug) Print("✅ SIMPLE SELL: Price in upper zone @", currentPrice, " (range: ", recentLow, "-", recentHigh, ")");
+            g_lastTradeTime = TimeCurrent();
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
 //| Calculate lot size                                                 |
 //+------------------------------------------------------------------+
 double CalculateLotSize()
@@ -851,50 +1272,139 @@ void ManagePortfolioHedge()
    
    double netLots = totalBuyLots - totalSellLots;
    
-   // BUY dominant
+   // BUY dominant (more BUY than SELL)
    if(netLots > g_minLot)
    {
-      if(maxBuyLoss > hedgeTriggerPoints)
+      // ปิด hedge ฝั่ง BUY ถ้ามี (เพราะตอนนี้ BUY dominant แล้ว)
+      if(g_buyHedge.isActive)
       {
-         if(!g_sellHedge.isActive)
+         // ปิดได้ถ้ามีกำไรเท่านั้น
+         if(GetHedgeProfit(g_buyHedge.hedgeTicket) >= 0)
          {
-            OpenPortfolioHedge(ORDER_TYPE_SELL, netLots);
-            if(Debug) Print("🛡️ Hedge: BUY loss=", maxBuyLoss, "pts -> Opening SELL hedge");
+            ClosePortfolioHedge(g_buyHedge);
+            if(Debug) Print("✅ Close BUY hedge: Profitable");
          }
       }
-      else if(g_sellHedge.isActive && maxBuyLoss < hedgeTriggerPoints * 0.5)
-      {
-         ClosePortfolioHedge(g_sellHedge);
-      }
       
-      if(g_buyHedge.isActive)
-         ClosePortfolioHedge(g_buyHedge);
+      // เปิด/ปรับ hedge ฝั่ง SELL เพื่อป้องกัน BUY positions
+      if(maxBuyLoss > hedgeTriggerPoints)
+      {
+         // ตรวจสอบ hedge ปัจจุบันเพียงพอหรือไม่
+         double requiredHedgeLots = netLots * hedgeLotMultiplier;
+         
+         if(!g_sellHedge.isActive)
+         {
+            // เปิด hedge ใหม่
+            OpenPortfolioHedge(ORDER_TYPE_SELL, netLots);
+            if(Debug) Print("🛡️ Hedge: BUY loss=", maxBuyLoss, "pts -> Opening SELL hedge ", requiredHedgeLots, " lots");
+         }
+         else
+         {
+            // ปรับ hedge ถ้า lots ไม่พอ (เพิ่มออเดอร์มา)
+            if(g_sellHedge.hedgeLots < requiredHedgeLots - g_minLot)
+            {
+               double additionalLots = requiredHedgeLots - g_sellHedge.hedgeLots;
+               additionalLots = MathFloor(additionalLots / g_lotStep) * g_lotStep;
+               if(additionalLots >= g_minLot)
+               {
+                  AddToPortfolioHedge(ORDER_TYPE_SELL, additionalLots);
+                  if(Debug) Print("🛡️ Add SELL hedge: +", additionalLots, " lots (total now ", g_sellHedge.hedgeLots, ")");
+               }
+            }
+         }
+      }
+      else if(g_sellHedge.isActive && maxBuyLoss < hedgeTriggerPoints * 0.3)
+      {
+         double hedgeProfit = GetHedgeProfit(g_sellHedge.hedgeTicket);
+         
+         // ปิด hedge ได้เฉพาะเมื่อ: hedge กำไร + loss ลดลงมาก
+         if(hedgeProfit >= minProfitToClose && maxBuyLoss < hedgeTriggerPoints * 0.1)
+         {
+            ClosePortfolioHedge(g_sellHedge);
+            if(Debug) Print("✅ Close SELL hedge: Loss minimal, Hedge profit=$", hedgeProfit);
+         }
+         else if(Debug)
+         {
+            Print("⏳ Keep SELL hedge: Hedge P/L=$", hedgeProfit, 
+                  ", BUY Loss=", maxBuyLoss, "pts (protect until swing reversal)");
+         }
+      }
    }
-   // SELL dominant
+   // SELL dominant (more SELL than BUY)
    else if(netLots < -g_minLot)
    {
+      // ปิด hedge ฝั่ง SELL ถ้ามี
+      if(g_sellHedge.isActive)
+      {
+         if(GetHedgeProfit(g_sellHedge.hedgeTicket) >= 0)
+         {
+            ClosePortfolioHedge(g_sellHedge);
+            if(Debug) Print("✅ Close SELL hedge: Profitable");
+         }
+      }
+      
+      // เปิด/ปรับ hedge ฝั่ง BUY
       if(maxSellLoss > hedgeTriggerPoints)
       {
+         double requiredHedgeLots = MathAbs(netLots) * hedgeLotMultiplier;
+         
          if(!g_buyHedge.isActive)
          {
             OpenPortfolioHedge(ORDER_TYPE_BUY, MathAbs(netLots));
-            if(Debug) Print("🛡️ Hedge: SELL loss=", maxSellLoss, "pts -> Opening BUY hedge");
+            if(Debug) Print("🛡️ Hedge: SELL loss=", maxSellLoss, "pts -> Opening BUY hedge ", requiredHedgeLots, " lots");
+         }
+         else
+         {
+            if(g_buyHedge.hedgeLots < requiredHedgeLots - g_minLot)
+            {
+               double additionalLots = requiredHedgeLots - g_buyHedge.hedgeLots;
+               additionalLots = MathFloor(additionalLots / g_lotStep) * g_lotStep;
+               if(additionalLots >= g_minLot)
+               {
+                  AddToPortfolioHedge(ORDER_TYPE_BUY, additionalLots);
+                  if(Debug) Print("🛡️ Add BUY hedge: +", additionalLots, " lots (total now ", g_buyHedge.hedgeLots, ")");
+               }
+            }
          }
       }
-      else if(g_buyHedge.isActive && maxSellLoss < hedgeTriggerPoints * 0.5)
+      else if(g_buyHedge.isActive && maxSellLoss < hedgeTriggerPoints * 0.3)
       {
-         ClosePortfolioHedge(g_buyHedge);
+         double hedgeProfit = GetHedgeProfit(g_buyHedge.hedgeTicket);
+         
+         if(hedgeProfit >= minProfitToClose && maxSellLoss < hedgeTriggerPoints * 0.1)
+         {
+            ClosePortfolioHedge(g_buyHedge);
+            if(Debug) Print("✅ Close BUY hedge: Loss minimal, Hedge profit=$", hedgeProfit);
+         }
+         else if(Debug)
+         {
+            Print("⏳ Keep BUY hedge: Hedge P/L=$", hedgeProfit,
+                  ", SELL Loss=", maxSellLoss, "pts (protect until swing reversal)");
+         }
       }
-      
-      if(g_sellHedge.isActive)
-         ClosePortfolioHedge(g_sellHedge);
    }
+   // Balanced (no dominant side)
    else
    {
+      // ปิด hedge เฉพาะเมื่อกำไรมากพอ
       if(g_buyHedge.isActive)
-         ClosePortfolioHedge(g_buyHedge);
+      {
+         double hedgeProfit = GetHedgeProfit(g_buyHedge.hedgeTicket);
+         if(hedgeProfit >= minProfitToClose)
+         {
+            ClosePortfolioHedge(g_buyHedge);
+            if(Debug) Print("✅ Close BUY hedge: Balanced, profit=$", hedgeProfit);
+         }
+      }
       if(g_sellHedge.isActive)
-         ClosePortfolioHedge(g_sellHedge);
+      {
+         double hedgeProfit = GetHedgeProfit(g_sellHedge.hedgeTicket);
+         if(hedgeProfit >= minProfitToClose)
+         {
+            ClosePortfolioHedge(g_sellHedge);
+            if(Debug) Print("✅ Close SELL hedge: Balanced, profit=$", hedgeProfit);
+         }
+      }
    }
 }
 
@@ -954,5 +1464,587 @@ void ClosePortfolioHedge(PortfolioHedge &hedge)
    hedge.isActive = false;
    hedge.hedgeTicket = 0;
    hedge.hedgeLots = 0;
+}
+
+//+------------------------------------------------------------------+
+//| Add to existing hedge position                                    |
+//+------------------------------------------------------------------+
+void AddToPortfolioHedge(ENUM_ORDER_TYPE hedgeType, double additionalLots)
+{
+   double price = (hedgeType == ORDER_TYPE_BUY) ? 
+                  SymbolInfoDouble(g_symbol, SYMBOL_ASK) : 
+                  SymbolInfoDouble(g_symbol, SYMBOL_BID);
+   
+   additionalLots = MathFloor(additionalLots / g_lotStep) * g_lotStep;
+   additionalLots = MathMax(additionalLots, g_minLot);
+   additionalLots = MathMin(additionalLots, g_maxLot);
+   
+   string comment = "PORTFOLIO_HEDGE_ADD_" + (hedgeType == ORDER_TYPE_BUY ? "BUY" : "SELL");
+   
+   bool success = false;
+   if(hedgeType == ORDER_TYPE_BUY)
+      success = trade.Buy(additionalLots, g_symbol, price, 0, 0, comment);
+   else
+      success = trade.Sell(additionalLots, g_symbol, price, 0, 0, comment);
+   
+   if(success)
+   {
+      // อัพเดท hedgeLots ใน struct
+      if(hedgeType == ORDER_TYPE_BUY)
+         g_buyHedge.hedgeLots += additionalLots;
+      else
+         g_sellHedge.hedgeLots += additionalLots;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Get hedge profit                                                  |
+//+------------------------------------------------------------------+
+double GetHedgeProfit(ulong ticket)
+{
+   if(ticket == 0) return 0;
+   
+   double totalProfit = 0;
+   
+   // หาทุกออเดอร์ที่เป็น hedge
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      if(PositionGetTicket(i) <= 0) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Magic) continue;
+      if(PositionGetString(POSITION_SYMBOL) != g_symbol) continue;
+      
+      string comment = PositionGetString(POSITION_COMMENT);
+      if(StringFind(comment, "PORTFOLIO_HEDGE") >= 0)
+      {
+         totalProfit += PositionGetDouble(POSITION_PROFIT);
+      }
+   }
+   
+   return totalProfit;
+}
+
+//+------------------------------------------------------------------+
+//| Lock Profit - Hedge Best Orders (Lowest BUY / Highest SELL)     |
+//+------------------------------------------------------------------+
+struct LockProfit
+{
+   ulong originalTicket;      // ออเดอร์ต้นฉบับ
+   ulong hedgeTicket;         // hedge ที่กันหน้าทุน
+   double hedgeLots;
+   bool isActive;
+   datetime lockTime;
+   double lockPrice;          // ราคาที่ lock
+};
+
+LockProfit g_lockedBestBuy;    // Lock profit สำหรับ BUY ต่ำสุด
+LockProfit g_lockedBestSell;   // Lock profit สำหรับ SELL สูงสุด
+LockProfit g_wrongSideHedges[]; // Hedge สำหรับออเดอร์ผิดทาง
+
+//+------------------------------------------------------------------+
+//| Check Swing and Lock Profit / Hedge Wrong-Side                   |
+//+------------------------------------------------------------------+
+void CheckSwingAndCleanupWrongSide()
+{
+   // หลักการใหม่:
+   // 1. ออเดอร์ผิดทาง → HEDGE (ไม่ปิด) → Lock Loss
+   // 2. ออเดอร์ถูกทางที่ดีที่สุด → HEDGE (กันหน้าทุน) → Lock Profit
+   //    - SELL สูงสุด = ขายแพงสุด → Lock Profit
+   //    - BUY ต่ำสุด = ซื้อถูกสุด → Lock Profit
+   
+   if(ArraySize(g_swings) < 2) return;
+   
+   // หา Recent Swing High และ Low
+   double recentSwingHigh = 0;
+   double recentSwingLow = 999999;
+   
+   for(int i = ArraySize(g_swings) - 1; i >= 0; i--)
+   {
+      int barsAgo = iBarShift(g_symbol, TF_Exec, g_swings[i].time);
+      if(barsAgo > 50) break;
+      
+      if(g_swings[i].isHigh && g_swings[i].price > recentSwingHigh)
+         recentSwingHigh = g_swings[i].price;
+      
+      if(!g_swings[i].isHigh && g_swings[i].price < recentSwingLow)
+         recentSwingLow = g_swings[i].price;
+   }
+   
+   if(recentSwingHigh == 0 || recentSwingLow == 999999) return;
+   
+   // รวบรวมออเดอร์ทั้งหมด
+   struct OrderInfo
+   {
+      ulong ticket;
+      double openPrice;
+      double profit;
+      double lots;
+      bool isBuy;
+   };
+   
+   OrderInfo allOrders[];
+   ArrayResize(allOrders, 0);
+   
+   double lowestBuyPrice = 999999;
+   double highestSellPrice = 0;
+   ulong lowestBuyTicket = 0;
+   ulong highestSellTicket = 0;
+   
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      if(PositionGetTicket(i) <= 0) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Magic) continue;
+      if(PositionGetString(POSITION_SYMBOL) != g_symbol) continue;
+      
+      string comment = PositionGetString(POSITION_COMMENT);
+      if(StringFind(comment, "HEDGE") >= 0) continue; // ข้าม hedge
+      if(StringFind(comment, "LOCK") >= 0) continue;  // ข้าม lock
+      
+      OrderInfo info;
+      info.ticket = PositionGetInteger(POSITION_TICKET);
+      info.openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      info.profit = PositionGetDouble(POSITION_PROFIT);
+      info.lots = PositionGetDouble(POSITION_VOLUME);
+      info.isBuy = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY);
+      
+      int size = ArraySize(allOrders);
+      ArrayResize(allOrders, size + 1);
+      allOrders[size] = info;
+      
+      // หา BUY ต่ำสุด (ซื้อถูกสุด)
+      if(info.isBuy && info.openPrice < lowestBuyPrice)
+      {
+         lowestBuyPrice = info.openPrice;
+         lowestBuyTicket = info.ticket;
+      }
+      
+      // หา SELL สูงสุด (ขายแพงสุด)
+      if(!info.isBuy && info.openPrice > highestSellPrice)
+      {
+         highestSellPrice = info.openPrice;
+         highestSellTicket = info.ticket;
+      }
+   }
+   
+   // 1. Lock Profit สำหรับ SELL สูงสุด (ออเดอร์ดีที่สุด)
+   if(highestSellTicket > 0 && highestSellPrice > recentSwingLow)
+   {
+      LockProfitOrder(highestSellTicket, highestSellPrice, false, "BEST_SELL");
+   }
+   
+   // 2. Lock Profit สำหรับ BUY ต่ำสุด (ออเดอร์ดีที่สุด)
+   if(lowestBuyTicket > 0 && lowestBuyPrice < recentSwingHigh)
+   {
+      LockProfitOrder(lowestBuyTicket, lowestBuyPrice, true, "BEST_BUY");
+   }
+   
+   // 3. Hedge ออเดอร์ผิดทาง (ไม่ปิด)
+   for(int i = 0; i < ArraySize(allOrders); i++)
+   {
+      bool isWrongSide = false;
+      string reason = "";
+      
+      // SELL ต่ำกว่า Swing Low = ผิดทาง
+      if(!allOrders[i].isBuy && allOrders[i].openPrice < recentSwingLow * 1.002)
+      {
+         isWrongSide = true;
+         reason = "SELL below swing";
+         HedgeWrongSideOrder(allOrders[i].ticket, allOrders[i].lots, true, reason);
+      }
+      
+      // BUY สูงกว่า Swing High = ผิดทาง
+      if(allOrders[i].isBuy && allOrders[i].openPrice > recentSwingHigh * 0.998)
+      {
+         isWrongSide = true;
+         reason = "BUY above swing";
+         HedgeWrongSideOrder(allOrders[i].ticket, allOrders[i].lots, false, reason);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Lock Profit Order - กันหน้าทุน (เหมือนมีกำไรแล้ว)              |
+//+------------------------------------------------------------------+
+void LockProfitOrder(ulong ticket, double price, bool isBuy, string label)
+{
+   // เช็คว่า lock แล้วหรือยัง
+   if(isBuy && g_lockedBestBuy.originalTicket == ticket && g_lockedBestBuy.isActive)
+      return; // lock แล้ว
+   
+   if(!isBuy && g_lockedBestSell.originalTicket == ticket && g_lockedBestSell.isActive)
+      return; // lock แล้ว
+   
+   if(!PositionSelectByTicket(ticket)) return;
+   
+   double lots = PositionGetDouble(POSITION_VOLUME);
+   double profit = PositionGetDouble(POSITION_PROFIT);
+   double currentPrice = iClose(g_symbol, TF_Exec, 0);
+   
+   // กันหน้าทุนเฉพาะเมื่อมีกำไรพอสมควร
+   if(profit < minProfitToClose) return;
+   
+   // เปิด hedge ตรงข้าม
+   bool success = false;
+   string comment = "LOCK_" + label + "_" + DoubleToString(ticket, 0);
+   
+   if(isBuy)
+   {
+      // BUY ต้นฉบับ → SELL hedge (lock profit)
+      double sellPrice = SymbolInfoDouble(g_symbol, SYMBOL_BID);
+      success = trade.Sell(lots, g_symbol, sellPrice, 0, 0, comment);
+   }
+   else
+   {
+      // SELL ต้นฉบับ → BUY hedge (lock profit)
+      double buyPrice = SymbolInfoDouble(g_symbol, SYMBOL_ASK);
+      success = trade.Buy(lots, g_symbol, buyPrice, 0, 0, comment);
+   }
+   
+   if(success)
+   {
+      if(isBuy)
+      {
+         g_lockedBestBuy.originalTicket = ticket;
+         g_lockedBestBuy.hedgeTicket = trade.ResultOrder();
+         g_lockedBestBuy.hedgeLots = lots;
+         g_lockedBestBuy.isActive = true;
+         g_lockedBestBuy.lockTime = TimeCurrent();
+         g_lockedBestBuy.lockPrice = currentPrice;
+      }
+      else
+      {
+         g_lockedBestSell.originalTicket = ticket;
+         g_lockedBestSell.hedgeTicket = trade.ResultOrder();
+         g_lockedBestSell.hedgeLots = lots;
+         g_lockedBestSell.isActive = true;
+         g_lockedBestSell.lockTime = TimeCurrent();
+         g_lockedBestSell.lockPrice = currentPrice;
+      }
+      
+      if(Debug) Print("🔒 LOCK PROFIT: ", label, "@", price, 
+                     " | Current P/L=$", DoubleToString(profit, 2),
+                     " | Hedge opened (profit locked!)");
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Hedge Wrong-Side Order - กันหน้าทุน (ออเดอร์ผิดทาง)            |
+//+------------------------------------------------------------------+
+void HedgeWrongSideOrder(ulong ticket, double lots, bool needBuyHedge, string reason)
+{
+   // เช็คว่า hedge แล้วหรือยัง
+   for(int i = 0; i < ArraySize(g_wrongSideHedges); i++)
+   {
+      if(g_wrongSideHedges[i].originalTicket == ticket && g_wrongSideHedges[i].isActive)
+         return; // hedge แล้ว
+   }
+   
+   if(!PositionSelectByTicket(ticket)) return;
+   
+   double profit = PositionGetDouble(POSITION_PROFIT);
+   double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+   
+   // เปิด hedge ตรงข้าม
+   bool success = false;
+   string comment = "HEDGE_WRONG_" + DoubleToString(ticket, 0);
+   
+   if(needBuyHedge)
+   {
+      // SELL ผิดทาง → BUY hedge
+      double buyPrice = SymbolInfoDouble(g_symbol, SYMBOL_ASK);
+      success = trade.Buy(lots, g_symbol, buyPrice, 0, 0, comment);
+   }
+   else
+   {
+      // BUY ผิดทาง → SELL hedge
+      double sellPrice = SymbolInfoDouble(g_symbol, SYMBOL_BID);
+      success = trade.Sell(lots, g_symbol, sellPrice, 0, 0, comment);
+   }
+   
+   if(success)
+   {
+      int size = ArraySize(g_wrongSideHedges);
+      ArrayResize(g_wrongSideHedges, size + 1);
+      
+      g_wrongSideHedges[size].originalTicket = ticket;
+      g_wrongSideHedges[size].hedgeTicket = trade.ResultOrder();
+      g_wrongSideHedges[size].hedgeLots = lots;
+      g_wrongSideHedges[size].isActive = true;
+      g_wrongSideHedges[size].lockTime = TimeCurrent();
+      g_wrongSideHedges[size].lockPrice = openPrice;
+      
+      if(Debug) Print("🛡️ HEDGE WRONG-SIDE: @", openPrice,
+                     " | Loss=$", DoubleToString(profit, 2),
+                     " | ", reason,
+                     " | Hedge opened (loss locked, wait for reversal)");
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Manage Locked Hedges - Close when profitable                     |
+//+------------------------------------------------------------------+
+void ManageLockedHedges()
+{
+   // จัดการ Best Buy Lock
+   if(g_lockedBestBuy.isActive)
+   {
+      // เช็คว่าออเดอร์ต้นฉบับยังอยู่ไหม
+      if(!PositionSelectByTicket(g_lockedBestBuy.originalTicket))
+      {
+         // ออเดอร์ต้นฉบับปิดแล้ว → ปิด hedge ด้วย
+         if(PositionSelectByTicket(g_lockedBestBuy.hedgeTicket))
+            trade.PositionClose(g_lockedBestBuy.hedgeTicket);
+         
+         g_lockedBestBuy.isActive = false;
+         if(Debug) Print("✅ Close LOCK: Original BUY closed");
+      }
+      else
+      {
+         // เช็คกำไรของ hedge
+         if(PositionSelectByTicket(g_lockedBestBuy.hedgeTicket))
+         {
+            double hedgeProfit = PositionGetDouble(POSITION_PROFIT);
+            double mainProfit = 0;
+            if(PositionSelectByTicket(g_lockedBestBuy.originalTicket))
+               mainProfit = PositionGetDouble(POSITION_PROFIT);
+            
+            // ปิด hedge เมื่อมีกำไรพอสมควร (ราคากลับตัว)
+            if(hedgeProfit >= minProfitToClose)
+            {
+               trade.PositionClose(g_lockedBestBuy.hedgeTicket);
+               g_lockedBestBuy.isActive = false;
+               
+               if(Debug) Print("✅ Close LOCK HEDGE: BUY lock profit=$", hedgeProfit,
+                              " | Main still open with profit=$", mainProfit);
+            }
+         }
+      }
+   }
+   
+   // จัดการ Best Sell Lock
+   if(g_lockedBestSell.isActive)
+   {
+      if(!PositionSelectByTicket(g_lockedBestSell.originalTicket))
+      {
+         if(PositionSelectByTicket(g_lockedBestSell.hedgeTicket))
+            trade.PositionClose(g_lockedBestSell.hedgeTicket);
+         
+         g_lockedBestSell.isActive = false;
+         if(Debug) Print("✅ Close LOCK: Original SELL closed");
+      }
+      else
+      {
+         if(PositionSelectByTicket(g_lockedBestSell.hedgeTicket))
+         {
+            double hedgeProfit = PositionGetDouble(POSITION_PROFIT);
+            double mainProfit = 0;
+            if(PositionSelectByTicket(g_lockedBestSell.originalTicket))
+               mainProfit = PositionGetDouble(POSITION_PROFIT);
+            
+            if(hedgeProfit >= minProfitToClose)
+            {
+               trade.PositionClose(g_lockedBestSell.hedgeTicket);
+               g_lockedBestSell.isActive = false;
+               
+               if(Debug) Print("✅ Close LOCK HEDGE: SELL lock profit=$", hedgeProfit,
+                              " | Main still open with profit=$", mainProfit);
+            }
+         }
+      }
+   }
+   
+   // จัดการ Wrong-Side Hedges
+   for(int i = ArraySize(g_wrongSideHedges) - 1; i >= 0; i--)
+   {
+      if(!g_wrongSideHedges[i].isActive) continue;
+      
+      // เช็คว่าออเดอร์ต้นฉบับยังอยู่ไหม
+      if(!PositionSelectByTicket(g_wrongSideHedges[i].originalTicket))
+      {
+         // ต้นฉบับปิดแล้ว → ปิด hedge
+         if(PositionSelectByTicket(g_wrongSideHedges[i].hedgeTicket))
+            trade.PositionClose(g_wrongSideHedges[i].hedgeTicket);
+         
+         g_wrongSideHedges[i].isActive = false;
+         if(Debug) Print("✅ Close WRONG-SIDE HEDGE: Original closed");
+      }
+      else
+      {
+         // เช็คกำไรของ hedge
+         if(PositionSelectByTicket(g_wrongSideHedges[i].hedgeTicket))
+         {
+            double hedgeProfit = PositionGetDouble(POSITION_PROFIT);
+            double mainProfit = 0;
+            if(PositionSelectByTicket(g_wrongSideHedges[i].originalTicket))
+               mainProfit = PositionGetDouble(POSITION_PROFIT);
+            
+            double totalProfit = hedgeProfit + mainProfit;
+            
+            // ปิด hedge + ต้นฉบับ เมื่อรวมกันเป็นบวก
+            if(totalProfit >= 0)
+            {
+               trade.PositionClose(g_wrongSideHedges[i].hedgeTicket);
+               trade.PositionClose(g_wrongSideHedges[i].originalTicket);
+               
+               g_wrongSideHedges[i].isActive = false;
+               
+               if(Debug) Print("✅ Close WRONG-SIDE PAIR: Hedge=$", hedgeProfit,
+                              " + Main=$", mainProfit,
+                              " = Total=$", totalProfit);
+            }
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Cleanup Inverted Grid (Old function - for reference)             |
+//+------------------------------------------------------------------+
+void CleanupInvertedGrid_OLD()
+{
+   // ฟังก์ชันเก่า - เก็บไว้เป็น reference
+   // ตอนนี้ใช้ CheckSwingAndCleanupWrongSide() แทน
+   /*
+   // Logic เก่า:
+   if(nearSwingLow)
+   {
+      // Close SELL orders ที่ต่ำกว่า Swing Low
+   }
+   else // Swing High
+   {
+      // Close BUY orders ที่สูงกว่า Swing High
+   }
+   */
+}
+
+//+------------------------------------------------------------------+
+//| Smart Hold Management - Hold until swing reversal + profit       |
+//+------------------------------------------------------------------+
+void SmartHoldManagement()
+{
+   // หลักการ: 
+   // 1. BUY ที่ Swing Low → ถือจนกว่าจะถึง Swing High (ราคากลับตัวลง)
+   // 2. SELL ที่ Swing High → ถือจนกว่าจะถึง Swing Low (ราคากลับตัวขึ้น)
+   // 3. ปิดเฉพาะเมื่อ: กำไร >= minProfitToClose
+   
+   double currentPrice = iClose(g_symbol, TF_Exec, 0);
+   
+   // หา Recent Swing High/Low
+   double recentHigh = 0;
+   double recentLow = 999999;
+   for(int i = 1; i <= 20; i++)
+   {
+      double high = iHigh(g_symbol, TF_Exec, i);
+      double low = iLow(g_symbol, TF_Exec, i);
+      if(high > recentHigh) recentHigh = high;
+      if(low < recentLow) recentLow = low;
+   }
+   
+   // ตรวจสอบ Swing Reversal
+   bool nearSwingHigh = (currentPrice >= recentHigh * 0.995); // ใกล้ swing high
+   bool nearSwingLow = (currentPrice <= recentLow * 1.005);   // ใกล้ swing low
+   
+   if(Debug && (nearSwingHigh || nearSwingLow))
+      Print("🔄 Swing Check: Price=", currentPrice, 
+            " | SwingHigh=", recentHigh, 
+            " | SwingLow=", recentLow);
+   
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(PositionGetTicket(i) <= 0) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Magic) continue;
+      if(PositionGetString(POSITION_SYMBOL) != g_symbol) continue;
+      
+      string comment = PositionGetString(POSITION_COMMENT);
+      if(StringFind(comment, "PORTFOLIO_HEDGE") >= 0) continue; // ข้าม hedge
+      
+      ulong ticket = PositionGetInteger(POSITION_TICKET);
+      double profit = PositionGetDouble(POSITION_PROFIT);
+      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      
+      bool shouldClose = false;
+      string reason = "";
+      
+      if(type == POSITION_TYPE_BUY)
+      {
+         // BUY Order: ปิดเมื่อ
+         // 1. ราคาใกล้ Swing High (จุดกลับตัว) + กำไรพอ
+         // 2. หรือกำไรมากพอแล้ว (take profit)
+         
+         if(nearSwingHigh && profit >= minProfitToClose)
+         {
+            shouldClose = true;
+            reason = "Swing High Reversal + Profit";
+         }
+         else if(profit >= minProfitToClose * 3) // กำไร 3 เท่า
+         {
+            shouldClose = true;
+            reason = "Large Profit";
+         }
+      }
+      else // SELL Order
+      {
+         // SELL Order: ปิดเมื่อ
+         // 1. ราคาใกล้ Swing Low (จุดกลับตัว) + กำไรพอ
+         // 2. หรือกำไรมากพอแล้ว
+         
+         if(nearSwingLow && profit >= minProfitToClose)
+         {
+            shouldClose = true;
+            reason = "Swing Low Reversal + Profit";
+         }
+         else if(profit >= minProfitToClose * 3)
+         {
+            shouldClose = true;
+            reason = "Large Profit";
+         }
+      }
+      
+      // ปิดออเดอร์ถ้าเงื่อนไขตรง
+      if(shouldClose)
+      {
+         if(trade.PositionClose(ticket))
+         {
+            if(Debug) Print("✅ Smart Close: ", 
+                           (type == POSITION_TYPE_BUY ? "BUY" : "SELL"),
+                           "@", openPrice, 
+                           " → Profit=$", profit,
+                           " | Reason: ", reason);
+         }
+      }
+      else
+      {
+         // ถือออเดอร์ต่อ
+         if(profit < 0 && Debug)
+         {
+            Print("⏳ HOLD ", 
+                  (type == POSITION_TYPE_BUY ? "BUY" : "SELL"),
+                  "@", openPrice,
+                  " | Loss=$", profit,
+                  " | Waiting for swing reversal...");
+         }
+      }
+   }
+   
+   // สรุปสถานะพอร์ต
+   double totalProfit = 0;
+   int totalOrders = 0;
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      if(PositionGetTicket(i) <= 0) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Magic) continue;
+      if(PositionGetString(POSITION_SYMBOL) != g_symbol) continue;
+      
+      string comment = PositionGetString(POSITION_COMMENT);
+      if(StringFind(comment, "PORTFOLIO_HEDGE") < 0) // ไม่นับ hedge
+      {
+         totalProfit += PositionGetDouble(POSITION_PROFIT);
+         totalOrders++;
+      }
+   }
+   
+   if(Debug && totalOrders > 0)
+      Print("📊 Portfolio: Orders=", totalOrders, 
+            " | Total P/L=$", DoubleToString(totalProfit, 2));
 }
 //+------------------------------------------------------------------+
