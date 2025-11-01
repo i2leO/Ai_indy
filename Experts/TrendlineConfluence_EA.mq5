@@ -285,6 +285,9 @@ void OnTick()
    // ✅ จัดการ SL สำหรับ hedge orders (ออเดอร์บวก → มี SL, ออเดอร์ลบ → ไม่มี SL)
    ManageHedgeSL();
    
+   // ✅ กันหน้าทุนสำหรับออเดอร์หลัก (ย้าย SL มา break-even เมื่อกำไรพอ)
+   ManageBreakEven();
+   
    // Smart Hold Management (close only when swing reversal + profit)
    if(enableSmartHold)
       SmartHoldManagement();
@@ -2099,6 +2102,97 @@ void ManageHedgeSL()
                            " | Loss=$", profit,
                            " | Let it recover");
          }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Manage Break-Even - กันหน้าทุนสำหรับออเดอร์หลัก                  |
+//+------------------------------------------------------------------+
+void ManageBreakEven()
+{
+   // เช็คออเดอร์หลักทั้งหมด (ไม่ใช่ hedge)
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      if(PositionGetTicket(i) <= 0) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Magic) continue;
+      if(PositionGetString(POSITION_SYMBOL) != g_symbol) continue;
+      
+      string comment = PositionGetString(POSITION_COMMENT);
+      
+      // ข้าม hedge orders
+      if(StringFind(comment, "PORTFOLIO_HEDGE") >= 0) continue;
+      if(StringFind(comment, "LOCK_") >= 0) continue;
+      if(StringFind(comment, "HEDGE") >= 0) continue;
+      
+      ulong ticket = PositionGetInteger(POSITION_TICKET);
+      double profit = PositionGetDouble(POSITION_PROFIT);
+      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      double currentPrice = PositionGetDouble(POSITION_PRICE_CURRENT);
+      double currentSL = PositionGetDouble(POSITION_SL);
+      double currentTP = PositionGetDouble(POSITION_TP);
+      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      
+      // คำนวณ profit points
+      double profitPoints = 0;
+      if(type == POSITION_TYPE_BUY)
+         profitPoints = (currentPrice - openPrice) / g_point;
+      else
+         profitPoints = (openPrice - currentPrice) / g_point;
+      
+      // ✅ เมื่อกำไร >= minProfitToClose (10 USD) หรือ 50 pips
+      // → ย้าย SL มา break-even + buffer
+      if(profit >= minProfitToClose || profitPoints >= 50)
+      {
+         double breakEvenSL = 0;
+         double buffer = 20 * g_point; // buffer 20 pips
+         
+         if(type == POSITION_TYPE_BUY)
+         {
+            // BUY: SL = entry + buffer (กันหน้าทุน)
+            breakEvenSL = openPrice + buffer;
+            
+            // ถ้ายังไม่มี SL หรือ SL ต่ำกว่า break-even → ปรับขึ้น
+            if(currentSL == 0 || currentSL < breakEvenSL)
+            {
+               // แต่ไม่ให้ SL เกิน current price (ป้องกัน immediate stop)
+               if(breakEvenSL < currentPrice - 10 * g_point)
+               {
+                  if(trade.PositionModify(ticket, breakEvenSL, currentTP))
+                  {
+                     if(Debug) Print("✅ BREAK-EVEN: ", comment,
+                                    " | Profit=$", profit, " (", profitPoints, "pts)",
+                                    " | SL moved to ", breakEvenSL, " (entry + ", buffer/g_point, " pips)");
+                  }
+               }
+            }
+         }
+         else // SELL
+         {
+            // SELL: SL = entry - buffer (กันหน้าทุน)
+            breakEvenSL = openPrice - buffer;
+            
+            // ถ้ายังไม่มี SL หรือ SL สูงกว่า break-even → ปรับลง
+            if(currentSL == 0 || currentSL > breakEvenSL)
+            {
+               // แต่ไม่ให้ SL ต่ำกว่า current price
+               if(breakEvenSL > currentPrice + 10 * g_point)
+               {
+                  if(trade.PositionModify(ticket, breakEvenSL, currentTP))
+                  {
+                     if(Debug) Print("✅ BREAK-EVEN: ", comment,
+                                    " | Profit=$", profit, " (", profitPoints, "pts)",
+                                    " | SL moved to ", breakEvenSL, " (entry - ", buffer/g_point, " pips)");
+                  }
+               }
+            }
+         }
+      }
+      // ✅ เมื่อกำไรมากขึ้น → ใช้ Trailing Stop (ตาม enableTrailingSL)
+      else if(profitPoints > trailingSL_Points && enableTrailingSL)
+      {
+         // Trailing stop logic อยู่ใน ManagePositions() อยู่แล้ว
+         // ส่วนนี้จะทำงานต่อหลังจาก break-even
       }
    }
 }
