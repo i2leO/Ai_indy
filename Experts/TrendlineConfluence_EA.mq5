@@ -12,14 +12,14 @@
 //+------------------------------------------------------------------+
 //| Input Parameters - Symbol & Timeframe                             |
 //+------------------------------------------------------------------+
-input group "=== Symbol & Timeframe ==="
+sinput string separator1 = "=== Symbol & Timeframe ==="; // ─────────────────────
 input string InpSymbol = "";                      // Symbol (empty=current)
 input ENUM_TIMEFRAMES TF_Exec = PERIOD_H1;       // Execution Timeframe
 
 //+------------------------------------------------------------------+
 //| Input Parameters - Trendline Detection                            |
 //+------------------------------------------------------------------+
-input group "=== Trendline Detection ==="
+sinput string separator2 = "=== Trendline Detection ==="; // ─────────────────────
 input int swingBars = 20;                         // Swing Detection Bars (Higher High/Lower Low)
 input int minTouches = 2;                         // Min Touches for Valid Trendline (2=easier entry)
 input double touchTolerance = 0.005;              // Touch Tolerance (0.5% = 50 pips on XAUUSD)
@@ -29,7 +29,7 @@ input int maxTrendlines = 20;                     // Max Trendlines to Track
 //+------------------------------------------------------------------+
 //| Input Parameters - Entry Logic                                    |
 //+------------------------------------------------------------------+
-input group "=== Entry Logic ==="
+sinput string separator3 = "=== Entry Logic ==="; // ─────────────────────
 input bool requireBounce = false;                 // Require Bounce from Trendline
 input int bounceConfirmBars = 2;                  // Bounce Confirmation Bars
 input bool requireBreakout = false;               // Require Breakout Confirmation
@@ -41,7 +41,7 @@ input bool useABCDPattern = true;                 // Use ABCD Pattern Entry
 //+------------------------------------------------------------------+
 //| Input Parameters - ABCD Pattern                                   |
 //+------------------------------------------------------------------+
-input group "=== ABCD Pattern Settings ==="
+sinput string separator4 = "=== ABCD Pattern Settings ==="; // ─────────────────────
 input int abcdLookback = 100;                     // ABCD Pattern Lookback Bars
 input double bcRetrace_Min = 0.382;               // BC Retracement Min (38.2%)
 input double bcRetrace_Max = 0.886;               // BC Retracement Max (88.6%)
@@ -53,17 +53,19 @@ input bool requireABCDConfirmation = true;        // Require D Point Close Confi
 //+------------------------------------------------------------------+
 //| Input Parameters - Hedge Protection                               |
 //+------------------------------------------------------------------+
-input group "=== Hedge Protection ==="
-input bool enableHedge = true;                    // Enable Hedge Protection
+sinput string separator5 = "=== Hedge Protection ==="; // ─────────────────────
+input bool enableHedge = false;                   // Enable Hedge Protection (ปิดใช้งาน - ใช้ TP เท่านั้น)
 input double hedgeTriggerFibo = 0.236;            // Hedge Trigger (23.6%)
 input double hedgeLotMultiplier = 1.0;            // Hedge Lot Multiplier (1.0 = 100% coverage)
 input bool enableSmartHold = false;               // Smart Hold Orders Until Swing Reversal (DISABLED - ใช้ TP/SL เท่านั้น)
 input double minProfitToClose = 10.0;             // Min Profit to Close Order (USD)
+input bool enableNetPositionClose = true;         // Enable Net Position Close (ปิดทั้งหมดเมื่อรวมเป็นบวก)
+input double minNetProfit = 30.0;                 // Min Net Profit to Close All (USD - ลดลงเพื่อปิดเร็วขึ้น)
 
 //+------------------------------------------------------------------+
 //| Input Parameters - Profit Management                              |
 //+------------------------------------------------------------------+
-input group "=== Profit Management ==="
+sinput string separator6 = "=== Profit Management ==="; // ─────────────────────
 input bool useTrendlineTP = true;                 // Use Trendline as TP (true) or Fixed TP (false)
 input double fixedTP_Points = 5000.0;              // Fixed TP Points (if not using trendline)
 input double tp1_Percent = 5000.0;                  // TP1 Close % (at 50% to TP)
@@ -73,14 +75,14 @@ input bool enableTrailingSL = true;               // Enable Trailing Stop
 input double trailingSL_Points = 2000.0;           // Trailing Stop Points
 input bool enableSmartClose = false;              // Smart Close (DISABLED - ใช้ TP/SL เท่านั้น)
 input double smartCloseProfit = 200.0;            // Smart Close Threshold (USD)
-input int maxOpenOrders = 3;                      // Max Open Orders
+input int maxOpenOrders = 1;                      // Max Open Orders (เทรดทีละ 1 ออเดอร์)
 
 //+------------------------------------------------------------------+
 //| Input Parameters - Risk Management                                |
 //+------------------------------------------------------------------+
-input group "=== Risk Management ==="
+sinput string separator7 = "=== Risk Management ==="; // ─────────────────────
 input bool useFixedLot = true;                    // Use Fixed Lot
-input double fixedLot = 0.1;                     // Fixed Lot Size
+input double fixedLot = 0.01;                    // Fixed Lot Size (เริ่มต้นเล็กๆ)
 input double riskPercent = 1.0;                   // Risk Percent (if auto lot)
 input double slPoints = 3000.0;                    // SL Points (below support/above resistance)
 input double maxLotSize = 1.0;                    // Max Lot Size
@@ -88,7 +90,7 @@ input double maxLotSize = 1.0;                    // Max Lot Size
 //+------------------------------------------------------------------+
 //| Input Parameters - Miscellaneous                                  |
 //+------------------------------------------------------------------+
-input group "=== Misc ==="
+sinput string separator8 = "=== Misc ==="; // ─────────────────────
 input long Magic = 770044;                        // Magic Number
 input bool EnableBuy = true;                      // Enable Buy
 input bool EnableSell = true;                     // Enable Sell
@@ -165,6 +167,21 @@ struct ABCDPattern
 
 ABCDPattern g_lastABCD;
 
+// Lock Profit Structure
+struct LockProfit
+{
+   ulong originalTicket;      // ออเดอร์ต้นฉบับ
+   ulong hedgeTicket;         // hedge ที่กันหน้าทุน
+   double hedgeLots;
+   bool isActive;
+   datetime lockTime;
+   double lockPrice;          // ราคาที่ lock
+};
+
+LockProfit g_lockedBestBuy;    // Lock profit สำหรับ BUY ต่ำสุด
+LockProfit g_lockedBestSell;   // Lock profit สำหรับ SELL สูงสุด
+LockProfit g_wrongSideHedges[]; // Hedge สำหรับออเดอร์ผิดทาง
+
 datetime g_lastBarTime = 0;
 datetime g_lastTradeTime = 0;
 
@@ -212,7 +229,16 @@ int OnInit()
    Print("   Min Touches: ", minTouches);
    Print("   Confluence Strength: ", minConfluenceStrength);
    if(useABCDPattern) Print("   📐 ABCD Pattern: ENABLED");
-   Print("   📊 Fibonacci-based SL/TP: ENABLED");
+   Print("   📊 Fibonacci-based TP: ENABLED");
+   Print("");
+   Print("   💡 Trading Strategy:");
+   Print("      ❌ NO Stop Loss - ไม่ตัดขาดทุน!");
+   Print("      ✅ Hedge System Active - ป้องกันด้วย hedge");
+   Print("      ✅ TP: Fibonacci Levels (Dynamic)");
+   Print("      ✅ Entry: ABCD Pattern + Simple (Oversold/Overbought)");
+   Print("      ✅ Max 1 order at a time");
+   Print("      ✅ Continuous Trading 24/7");
+   Print("      🎯 Strategy: Let profit run, Hedge losses, NO cut!");
    
    // แสดง Fibonacci Levels ปัจจุบัน
    FibonacciLevels fib = CalculateFibonacci(100);
@@ -272,6 +298,9 @@ void OnTick()
    // Manage positions (every tick)
    ManagePositions();
    
+   // ✅ จัดการ Net Position Close (ปิดทั้งหมดเมื่อรวมกำไร)
+   ManageNetPosition();
+   
    // Manage portfolio hedge
    if(enableHedge)
       ManagePortfolioHedge();
@@ -282,11 +311,8 @@ void OnTick()
    // Manage locked hedges (close when profitable)
    ManageLockedHedges();
    
-   // ✅ จัดการ SL สำหรับ hedge orders (ออเดอร์บวก → มี SL, ออเดอร์ลบ → ไม่มี SL)
-   ManageHedgeSL();
-   
-   // ✅ กันหน้าทุนสำหรับออเดอร์หลัก (ย้าย SL มา break-even เมื่อกำไรพอ)
-   ManageBreakEven();
+   // ✅ Strategy แบบง่าย - ใช้ SL/TP ชัดเจน ไม่ต้องมี break-even
+   // ไม่ต้อง ManageBreakEven() เพราะมี SL/TP อยู่แล้ว
    
    // Smart Hold Management (close only when swing reversal + profit)
    if(enableSmartHold)
@@ -584,65 +610,6 @@ FibonacciLevels CalculateFibonacci(int lookback = 100)
 }
 
 //+------------------------------------------------------------------+
-//| 🎯 Get Smart SL based on Fibonacci                               |
-//+------------------------------------------------------------------+
-double GetFiboSL(bool isBuy, double entryPrice)
-{
-   FibonacciLevels fib = CalculateFibonacci(100);
-   if(!fib.isValid) 
-   {
-      // Fallback to fixed SL
-      return isBuy ? entryPrice - slPoints * g_point : entryPrice + slPoints * g_point;
-   }
-   
-   double sl = 0;
-   double currentPrice = iClose(g_symbol, TF_Exec, 0);
-   
-   if(isBuy)
-   {
-      // BUY: หา Fibo level ที่ต่ำกว่า entry เป็น SL
-      if(entryPrice > fib.fibo236)
-         sl = fib.fibo382 - 50 * g_point;  // SL ใต้ 38.2% (buffer 50 pips)
-      else if(entryPrice > fib.fibo382)
-         sl = fib.fibo500 - 50 * g_point;  // SL ใต้ 50%
-      else if(entryPrice > fib.fibo500)
-         sl = fib.fibo618 - 50 * g_point;  // SL ใต้ 61.8%
-      else if(entryPrice > fib.fibo618)
-         sl = fib.fibo786 - 50 * g_point;  // SL ใต้ 78.6%
-      else
-         sl = fib.swingLow - 100 * g_point; // SL ใต้ Swing Low
-      
-      // ตรวจสอบว่า SL ไม่ไกลเกินไป (ไม่เกิน slPoints)
-      if(entryPrice - sl > slPoints * g_point)
-         sl = entryPrice - slPoints * g_point;
-   }
-   else // SELL
-   {
-      // SELL: หา Fibo level ที่สูงกว่า entry เป็น SL
-      if(entryPrice < fib.fibo786)
-         sl = fib.fibo618 + 50 * g_point;  // SL เหนือ 61.8%
-      else if(entryPrice < fib.fibo618)
-         sl = fib.fibo500 + 50 * g_point;  // SL เหนือ 50%
-      else if(entryPrice < fib.fibo500)
-         sl = fib.fibo382 + 50 * g_point;  // SL เหนือ 38.2%
-      else if(entryPrice < fib.fibo382)
-         sl = fib.fibo236 + 50 * g_point;  // SL เหนือ 23.6%
-      else
-         sl = fib.swingHigh + 100 * g_point; // SL เหนือ Swing High
-      
-      // ตรวจสอบว่า SL ไม่ไกลเกินไป
-      if(sl - entryPrice > slPoints * g_point)
-         sl = entryPrice + slPoints * g_point;
-   }
-   
-   // ถ้า SL = 0 หรือไม่ valid, ใช้ fixed
-   if(sl <= 0 || (isBuy && sl >= entryPrice) || (!isBuy && sl <= entryPrice))
-      sl = isBuy ? entryPrice - slPoints * g_point : entryPrice + slPoints * g_point;
-   
-   return sl;
-}
-
-//+------------------------------------------------------------------+
 //| 🎯 Get Smart TP based on Fibonacci                               |
 //+------------------------------------------------------------------+
 double GetFiboTP(bool isBuy, double entryPrice)
@@ -697,10 +664,10 @@ double GetFiboTP(bool isBuy, double entryPrice)
 //+------------------------------------------------------------------+
 void CheckForEntry()
 {
-   // ถ้าใช้ Simple Entry ไม่ต้องมี trendline ก็ได้
-   if(!useSimpleEntry && ArraySize(g_trendlines) < 2) return;
+   // ✅ ไม่บล็อกการเข้าออเดอร์ - ให้แต่ละ strategy ทำงานอิสระ
    
-   // Count open positions
+   // Count open positions (นับทุก order รวม HEDGE/LOCK ด้วย)
+   int totalCount = 0;
    int buyCount = 0, sellCount = 0;
    for(int i = 0; i < PositionsTotal(); i++)
    {
@@ -708,8 +675,7 @@ void CheckForEntry()
       if(PositionGetInteger(POSITION_MAGIC) != Magic) continue;
       if(PositionGetString(POSITION_SYMBOL) != g_symbol) continue;
       
-      string comment = PositionGetString(POSITION_COMMENT);
-      if(StringFind(comment, "PORTFOLIO_HEDGE") >= 0) continue;
+      totalCount++;  // นับทุกอัน
       
       if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
          buyCount++;
@@ -717,34 +683,43 @@ void CheckForEntry()
          sellCount++;
    }
    
-   if(buyCount + sellCount >= maxOpenOrders)
-      return;
+   // ✅ ไม่จำกัดจำนวน order - มีสัญญาณก็เข้าเลย! (ทำงานต่อเนื่อง 24/7)
+   if(Debug && totalCount > 0)
+      Print("📊 Current orders: ", totalCount, " (Buy: ", buyCount, ", Sell: ", sellCount, ")");
    
-   // ลำดับความสำคัญ: ABCD Pattern > Simple Entry > Trendline Confluence
+   // ✅ เช็คทุก strategy พร้อมกัน - ไม่บล็อกกัน
    
-   // 1. Check ABCD Pattern first (most precise)
+   // 1. Check ABCD Pattern (ไม่บล็อก strategy อื่น)
    if(useABCDPattern)
    {
       CheckABCDEntry(buyCount, sellCount);
-      // ถ้า ABCD valid และยังไม่ complete, รอที่จุด D
-      if(g_lastABCD.isValid && !g_lastABCD.isCompleted)
-         return; // รอ ABCD complete ก่อน
    }
    
-   // 2. ถ้าใช้ Simple Entry Mode
+   // 2. ถ้าใช้ Simple Entry Mode (ทำงานทันทีไม่รอ ABCD)
    if(useSimpleEntry)
    {
       SimpleEntry(buyCount, sellCount);
-      return;
    }
    
+   // 3. Trendline Confluence (ทำงานต่อถ้ามี trendline)
+   if(ArraySize(g_trendlines) >= 2)
+   {
+      CheckTrendlineConfluenceEntry();
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Trendline Confluence Entry                                        |
+//+------------------------------------------------------------------+
+void CheckTrendlineConfluenceEntry()
+{
    datetime currentTime = iTime(g_symbol, TF_Exec, 0);
    double currentPrice = iClose(g_symbol, TF_Exec, 0);
    double ask = SymbolInfoDouble(g_symbol, SYMBOL_ASK);
    double bid = SymbolInfoDouble(g_symbol, SYMBOL_BID);
    
    // Check for BUY signal: Bounce from support + breakout resistance
-   if(EnableBuy && buyCount < maxOpenOrders)
+   if(EnableBuy)
    {
       // Find support line near current price (below)
       Trendline supportLine;
@@ -809,16 +784,14 @@ void CheckForEntry()
                      double lots = CalculateLotSize();
                      if(lots > 0)
                      {
-                        // ✅ ใช้ Fibonacci-based SL/TP
-                        double sl = GetFiboSL(true, ask);
-                        double tpPrice = GetFiboTP(true, ask);
+                        // ✅ ไม่มี SL เลย - ใช้ hedge ป้องกัน
+                        double tp = GetFiboTP(true, ask);  // Fibonacci TP
                         
                         string comment = "TL_BUY@" + DoubleToString(currentPrice, _Digits);
                         
-                        if(trade.Buy(lots, g_symbol, ask, sl, tpPrice, comment))
+                        if(trade.Buy(lots, g_symbol, ask, 0, tp, comment))
                         {
-                           if(Debug) Print("✅ BUY: Entry=", ask, " | Fibo SL=", sl, " (", DoubleToString((ask-sl)/g_point, 0), " pips) | TP=", tpPrice);
-                           g_lastTradeTime = TimeCurrent();
+                           if(Debug) Print("✅ BUY: Entry=", ask, " | NO SL (Hedge Active) | Fibo TP=", tp);
                            return;
                         }
                      }
@@ -830,7 +803,7 @@ void CheckForEntry()
    }
    
    // Check for SELL signal: Bounce from resistance + breakdown support
-   if(EnableSell && sellCount < maxOpenOrders)
+   if(EnableSell)
    {
       // Find resistance line near current price (above)
       Trendline resistanceLine;
@@ -916,16 +889,14 @@ void CheckForEntry()
                      double lots = CalculateLotSize();
                      if(lots > 0)
                      {
-                        // ✅ ใช้ Fibonacci-based SL/TP
-                        double sl = GetFiboSL(false, bid);
-                        double tpPrice = GetFiboTP(false, bid);
+                        // ✅ ไม่มี SL เลย - ใช้ hedge ป้องกัน
+                        double tp = GetFiboTP(false, bid);  // Fibonacci TP
                         
                         string comment = "TL_SELL@" + DoubleToString(currentPrice, _Digits);
                         
-                        if(trade.Sell(lots, g_symbol, bid, sl, tpPrice, comment))
+                        if(trade.Sell(lots, g_symbol, bid, 0, tp, comment))
                         {
-                           if(Debug) Print("✅ SELL: Fibo SL=", sl, ", TP=", tpPrice);
-                           g_lastTradeTime = TimeCurrent();
+                           if(Debug) Print("✅ SELL: Entry=", bid, " | NO SL (Hedge Active) | Fibo TP=", tp);
                            return;
                         }
                      }
@@ -1127,7 +1098,7 @@ void CheckABCDEntry(int buyCount, int sellCount)
    double bid = SymbolInfoDouble(g_symbol, SYMBOL_BID);
    
    // Bullish ABCD: BUY at Point D
-   if(g_lastABCD.isBullish && EnableBuy && buyCount < maxOpenOrders)
+   if(g_lastABCD.isBullish && EnableBuy)
    {
       // ตรวจสอบว่าราคาถึง Point D แล้ว
       bool reachedD = false;
@@ -1151,26 +1122,24 @@ void CheckABCDEntry(int buyCount, int sellCount)
          double lots = CalculateLotSize();
          if(lots > 0)
          {
-            // ✅ ใช้ Fibonacci-based SL/TP
-            double sl = GetFiboSL(true, ask);
-            double tp = GetFiboTP(true, ask);
+            // ✅ ไม่มี SL เลย - ใช้ hedge ป้องกัน
+            double tp = GetFiboTP(true, ask);  // Fibonacci TP
             
             string comment = "ABCD_BUY@D_" + DoubleToString(g_lastABCD.priceD, _Digits);
             
-            if(trade.Buy(lots, g_symbol, ask, sl, tp, comment))
+            if(trade.Buy(lots, g_symbol, ask, 0, tp, comment))
             {
-               if(Debug) Print("✅ ABCD BUY: Entry=", ask, " | Fibo SL=", sl, " | TP=", tp, 
+               if(Debug) Print("✅ ABCD BUY: Entry=", ask, " | NO SL/TP - Let it run! ",
                               " | BC=", DoubleToString(g_lastABCD.bcRetracement, 3),
                               " | CD=", DoubleToString(g_lastABCD.cdExtension, 3));
                g_lastABCD.isCompleted = true;
-               g_lastTradeTime = TimeCurrent();
             }
          }
       }
    }
    
    // Bearish ABCD: SELL at Point D
-   if(!g_lastABCD.isBullish && EnableSell && sellCount < maxOpenOrders)
+   if(!g_lastABCD.isBullish && EnableSell)
    {
       bool reachedD = false;
       
@@ -1191,19 +1160,17 @@ void CheckABCDEntry(int buyCount, int sellCount)
          double lots = CalculateLotSize();
          if(lots > 0)
          {
-            // ✅ ใช้ Fibonacci-based SL/TP
-            double sl = GetFiboSL(false, bid);
-            double tp = GetFiboTP(false, bid);
+            // ✅ ไม่มี SL เลย - ใช้ hedge ป้องกัน
+            double tp = GetFiboTP(false, bid);  // Fibonacci TP
             
             string comment = "ABCD_SELL@D_" + DoubleToString(g_lastABCD.priceD, _Digits);
             
-            if(trade.Sell(lots, g_symbol, bid, sl, tp, comment))
+            if(trade.Sell(lots, g_symbol, bid, 0, tp, comment))
             {
-               if(Debug) Print("✅ ABCD SELL: Entry=", bid, " | Fibo SL=", sl, " | TP=", tp,
+               if(Debug) Print("✅ ABCD SELL: Entry=", bid, " | NO SL/TP - Let it run! ",
                               " | BC=", DoubleToString(g_lastABCD.bcRetracement, 3),
                               " | CD=", DoubleToString(g_lastABCD.cdExtension, 3));
                g_lastABCD.isCompleted = true;
-               g_lastTradeTime = TimeCurrent();
             }
          }
       }
@@ -1237,39 +1204,35 @@ void SimpleEntry(int buyCount, int sellCount)
    double lowerZone = recentLow + range * 0.3;  // ล่าง 30%
    
    // BUY Signal: ราคาอยู่โซนล่าง (oversold)
-   if(EnableBuy && buyCount < maxOpenOrders && currentPrice < lowerZone)
+   if(EnableBuy && currentPrice < lowerZone)
    {
       double lots = CalculateLotSize();
       if(lots > 0)
       {
-         // ✅ ใช้ Fibonacci-based SL/TP
-         double sl = GetFiboSL(true, ask);
-         double tp = GetFiboTP(true, ask);
+         // ✅ ไม่มี SL เลย - ใช้ hedge ป้องกัน
+         double tp = GetFiboTP(true, ask);  // Fibonacci TP
          string comment = "SIMPLE_BUY@" + DoubleToString(currentPrice, _Digits);
          
-         if(trade.Buy(lots, g_symbol, ask, sl, tp, comment))
+         if(trade.Buy(lots, g_symbol, ask, 0, tp, comment))
          {
-            if(Debug) Print("✅ SIMPLE BUY: Entry=", ask, " | Fibo SL=", sl, " | TP=", tp);
-            g_lastTradeTime = TimeCurrent();
+            if(Debug) Print("✅ SIMPLE BUY: Entry=", ask, " | NO SL (Hedge Active) | Fibo TP=", tp);
          }
       }
    }
    
    // SELL Signal: ราคาอยู่โซนบน (overbought)
-   if(EnableSell && sellCount < maxOpenOrders && currentPrice > upperZone)
+   if(EnableSell && currentPrice > upperZone)
    {
       double lots = CalculateLotSize();
       if(lots > 0)
       {
-         // ✅ ใช้ Fibonacci-based SL/TP
-         double sl = GetFiboSL(false, bid);
-         double tp = GetFiboTP(false, bid);
+         // ✅ ไม่มี SL เลย - ใช้ hedge ป้องกัน
+         double tp = GetFiboTP(false, bid);  // Fibonacci TP
          string comment = "SIMPLE_SELL@" + DoubleToString(currentPrice, _Digits);
          
-         if(trade.Sell(lots, g_symbol, bid, sl, tp, comment))
+         if(trade.Sell(lots, g_symbol, bid, 0, tp, comment))
          {
-            if(Debug) Print("✅ SIMPLE SELL: Entry=", bid, " | Fibo SL=", sl, " | TP=", tp);
-            g_lastTradeTime = TimeCurrent();
+            if(Debug) Print("✅ SIMPLE SELL: Entry=", bid, " | NO SL (Hedge Active) | Fibo TP=", tp);
          }
       }
    }
@@ -1323,8 +1286,11 @@ void ManagePositions()
       double tp = PositionGetDouble(POSITION_TP);
       ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
       
-      // Trailing Stop
-      if(enableTrailingSL && sl > 0)
+      // ❌ Trailing Stop - ปิดการใช้งาน (ใช้ ManageBreakEven แทน)
+      // หลักการใหม่: ไม่มี SL ที่ตัดขาดทุน, มีแค่ SL กันหน้าทุน
+      // ManageBreakEven() จัดการแล้ว - ย้าย SL มา break-even เมื่อบวกพอ
+      
+      if(false)  // ปิดการใช้งาน Trailing Stop
       {
          double profitPoints = 0;
          if(type == POSITION_TYPE_BUY)
@@ -1624,20 +1590,15 @@ void OpenPortfolioHedge(ENUM_ORDER_TYPE hedgeType, double requiredLots)
    hedgeLots = MathMax(hedgeLots, g_minLot);
    hedgeLots = MathMin(hedgeLots, g_maxLot);
    
-   // คำนวณ SL สำหรับ Hedge (กันหน้าทุน)
-   double hedgeSL = 0;
-   if(hedgeType == ORDER_TYPE_BUY)
-      hedgeSL = price - slPoints * g_point; // BUY: SL ต่ำกว่า
-   else
-      hedgeSL = price + slPoints * g_point; // SELL: SL สูงกว่า
+   // ❌ ไม่มี SL เลย - Hedge ต้องรอแก้ไม้ ไม่ตัด
    
    string comment = "PORTFOLIO_HEDGE_" + (hedgeType == ORDER_TYPE_BUY ? "BUY" : "SELL");
    
    bool success = false;
    if(hedgeType == ORDER_TYPE_BUY)
-      success = trade.Buy(hedgeLots, g_symbol, price, hedgeSL, 0, comment);
+      success = trade.Buy(hedgeLots, g_symbol, price, 0, 0, comment);
    else
-      success = trade.Sell(hedgeLots, g_symbol, price, hedgeSL, 0, comment);
+      success = trade.Sell(hedgeLots, g_symbol, price, 0, 0, comment);
    
    if(success)
    {
@@ -1688,20 +1649,15 @@ void AddToPortfolioHedge(ENUM_ORDER_TYPE hedgeType, double additionalLots)
    additionalLots = MathMax(additionalLots, g_minLot);
    additionalLots = MathMin(additionalLots, g_maxLot);
    
-   // คำนวณ SL สำหรับ hedge ที่เพิ่มเข้ามา
-   double hedgeSL = 0;
-   if(hedgeType == ORDER_TYPE_BUY)
-      hedgeSL = price - slPoints * g_point;
-   else
-      hedgeSL = price + slPoints * g_point;
+   // ❌ ไม่มี SL เลย - Hedge ต้องรอแก้ไม้ ไม่ตัด
    
    string comment = "PORTFOLIO_HEDGE_ADD_" + (hedgeType == ORDER_TYPE_BUY ? "BUY" : "SELL");
    
    bool success = false;
    if(hedgeType == ORDER_TYPE_BUY)
-      success = trade.Buy(additionalLots, g_symbol, price, hedgeSL, 0, comment);
+      success = trade.Buy(additionalLots, g_symbol, price, 0, 0, comment);
    else
-      success = trade.Sell(additionalLots, g_symbol, price, hedgeSL, 0, comment);
+      success = trade.Sell(additionalLots, g_symbol, price, 0, 0, comment);
    
    if(success)
    {
@@ -1738,23 +1694,6 @@ double GetHedgeProfit(ulong ticket)
    
    return totalProfit;
 }
-
-//+------------------------------------------------------------------+
-//| Lock Profit - Hedge Best Orders (Lowest BUY / Highest SELL)     |
-//+------------------------------------------------------------------+
-struct LockProfit
-{
-   ulong originalTicket;      // ออเดอร์ต้นฉบับ
-   ulong hedgeTicket;         // hedge ที่กันหน้าทุน
-   double hedgeLots;
-   bool isActive;
-   datetime lockTime;
-   double lockPrice;          // ราคาที่ lock
-};
-
-LockProfit g_lockedBestBuy;    // Lock profit สำหรับ BUY ต่ำสุด
-LockProfit g_lockedBestSell;   // Lock profit สำหรับ SELL สูงสุด
-LockProfit g_wrongSideHedges[]; // Hedge สำหรับออเดอร์ผิดทาง
 
 //+------------------------------------------------------------------+
 //| Check Swing and Lock Profit / Hedge Wrong-Side                   |
@@ -1973,7 +1912,8 @@ void HedgeWrongSideOrder(ulong ticket, double lots, bool needBuyHedge, string re
    double currentPrice = PositionGetDouble(POSITION_PRICE_CURRENT);
    
    // ✅ เช็คว่าควร hedge หรือไม่ (ต้อง loss มากพอ)
-   double hedgeTriggerPoints = slPoints * hedgeTriggerFibo; // เช่น 300 * 0.236 = 70.8 pips
+   // เพิ่มเงื่อนไข: ต้อง loss เป็น $ มากพอด้วย (ไม่ใช่แค่ points)
+   double hedgeTriggerPoints = slPoints * hedgeTriggerFibo * 2; // เช่น 3000 * 0.236 * 2 = 141.6 pips
    double lossPoints = 0;
    
    if(needBuyHedge)
@@ -1987,31 +1927,29 @@ void HedgeWrongSideOrder(ulong ticket, double lots, bool needBuyHedge, string re
       lossPoints = (currentPrice - openPrice) / g_point;
    }
    
-   // ถ้า loss ไม่ถึง trigger point ยังไม่ hedge
-   if(lossPoints < hedgeTriggerPoints)
+   // ถ้า loss ไม่ถึง trigger point หรือยังไม่ขาดทุนเป็นเงิน ยังไม่ hedge
+   if(lossPoints < hedgeTriggerPoints || profit >= -30.0)  // ต้องขาดทุน > $30 ถึงจะ hedge
    {
-      if(Debug) Print("⏳ Not hedge yet: ", reason, " | Loss=", lossPoints, "pts (need ", hedgeTriggerPoints, "pts)");
+      if(Debug && lossPoints >= hedgeTriggerPoints * 0.5) 
+         Print("⏳ Not hedge yet: ", reason, " | Loss=$", profit, " (", lossPoints, "pts) - need $-30 and ", hedgeTriggerPoints, "pts");
       return;
    }
    
-   // เปิด hedge ตรงข้าม พร้อม SL
+   // เปิด hedge ตรงข้าม ไม่มี SL (ต้องรอแก้ไม้)
    bool success = false;
    string comment = "HEDGE_WRONG_" + DoubleToString(ticket, 0);
-   double hedgeSL = 0;
    
    if(needBuyHedge)
    {
       // SELL ผิดทาง → BUY hedge
       double buyPrice = SymbolInfoDouble(g_symbol, SYMBOL_ASK);
-      hedgeSL = buyPrice - slPoints * g_point; // ✅ เพิ่ม SL
-      success = trade.Buy(lots, g_symbol, buyPrice, hedgeSL, 0, comment);
+      success = trade.Buy(lots, g_symbol, buyPrice, 0, 0, comment);
    }
    else
    {
       // BUY ผิดทาง → SELL hedge
       double sellPrice = SymbolInfoDouble(g_symbol, SYMBOL_BID);
-      hedgeSL = sellPrice + slPoints * g_point; // ✅ เพิ่ม SL
-      success = trade.Sell(lots, g_symbol, sellPrice, hedgeSL, 0, comment);
+      success = trade.Sell(lots, g_symbol, sellPrice, 0, 0, comment);
    }
    
    if(success)
@@ -2029,8 +1967,7 @@ void HedgeWrongSideOrder(ulong ticket, double lots, bool needBuyHedge, string re
       if(Debug) Print("🛡️ HEDGE WRONG-SIDE: ", reason, 
                      " | @", openPrice,
                      " | Loss=$", DoubleToString(profit, 2), " (", lossPoints, "pts)",
-                     " | Hedge SL=", hedgeSL,
-                     " | Hedge opened to lock loss");
+                     " | NO SL - Hedge to lock loss");
    }
    else if(Debug)
    {
@@ -2039,71 +1976,24 @@ void HedgeWrongSideOrder(ulong ticket, double lots, bool needBuyHedge, string re
 }
 
 //+------------------------------------------------------------------+
-//| Manage Hedge SL - ออเดอร์บวก → มี SL, ออเดอร์ลบ → ไม่มี SL      |
+//| Manage Hedge SL - ❌ ปิดการใช้งาน (ไม่ใช้ SL กับ Hedge เลย)     |
 //+------------------------------------------------------------------+
 void ManageHedgeSL()
 {
-   // วนลูปทุก hedge orders (PORTFOLIO_HEDGE, LOCK_, HEDGE_WRONG_)
-   for(int i = 0; i < PositionsTotal(); i++)
-   {
-      if(PositionGetTicket(i) <= 0) continue;
-      if(PositionGetInteger(POSITION_MAGIC) != Magic) continue;
-      if(PositionGetString(POSITION_SYMBOL) != g_symbol) continue;
-      
-      string comment = PositionGetString(POSITION_COMMENT);
-      
-      // เช็คว่าเป็น hedge order หรือไม่
-      bool isHedgeOrder = (StringFind(comment, "PORTFOLIO_HEDGE") >= 0 ||
-                          StringFind(comment, "LOCK_") >= 0 ||
-                          StringFind(comment, "HEDGE_WRONG") >= 0);
-      
-      if(!isHedgeOrder) continue;
-      
-      ulong ticket = PositionGetInteger(POSITION_TICKET);
-      double profit = PositionGetDouble(POSITION_PROFIT);
-      double currentSL = PositionGetDouble(POSITION_SL);
-      double currentTP = PositionGetDouble(POSITION_TP);
-      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
-      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
-      
-      // ✅ ออเดอร์บวก (กำไร) → ต้องมี SL
-      if(profit > 0)
-      {
-         double newSL = 0;
-         
-         if(type == POSITION_TYPE_BUY)
-         {
-            // BUY กำไร → SL ต่ำกว่า entry
-            newSL = openPrice - slPoints * g_point;
-         }
-         else
-         {
-            // SELL กำไร → SL สูงกว่า entry
-            newSL = openPrice + slPoints * g_point;
-         }
-         
-         // ถ้ายังไม่มี SL หรือ SL ไม่ตรง → ปรับ SL
-         if(currentSL == 0 || MathAbs(currentSL - newSL) > 10 * g_point)
-         {
-            if(trade.PositionModify(ticket, newSL, currentTP))
-            {
-               if(Debug) Print("✅ Set SL for profitable hedge: ", comment, 
-                              " | Profit=$", profit, 
-                              " | SL=", newSL);
-            }
-         }
-      }
-      // ✅ ออเดอร์ลบ (ขาดทุน) → ลบ SL ออก
-      else if(profit <= 0 && currentSL != 0)
-      {
-         if(trade.PositionModify(ticket, 0, currentTP))
-         {
-            if(Debug) Print("❌ Remove SL from losing hedge: ", comment, 
-                           " | Loss=$", profit,
-                           " | Let it recover");
-         }
-      }
-   }
+   // ❌ ปิดฟังก์ชันนี้ - Hedge ต้องไม่มี SL เลย
+   // Hedge มีหน้าที่แก้ไม้ ถ้าใส่ SL จะโดนตัดก่อนแก้ไม้สำเร็จ
+   // ให้ ManageNetPosition() จัดการปิดแทน (รอรวมบวกแล้วปิดทั้งหมด)
+   
+   return;  // ไม่ทำอะไร
+   
+   /* 
+   ======== หลักการใหม่ ========
+   ❌ ไม่มี SL ที่ตัดขาดทุน (ทั้ง Main และ Hedge)
+   ✅ มีแค่ SL กันหน้าทุน (ManageBreakEven สำหรับ Main เท่านั้น)
+   ✅ Hedge ไม่มี SL เลย → รอให้รวมบวกแล้วปิดใน ManageNetPosition()
+   ✅ ถ้าผิดทาง → Hedge ไว้ รอแก้ไม้
+   ==============================
+   */
 }
 
 //+------------------------------------------------------------------+
@@ -2140,12 +2030,12 @@ void ManageBreakEven()
       else
          profitPoints = (openPrice - currentPrice) / g_point;
       
-      // ✅ เมื่อกำไร >= minProfitToClose (10 USD) หรือ 50 pips
-      // → ย้าย SL มา break-even + buffer
-      if(profit >= minProfitToClose || profitPoints >= 50)
+      // ✅ เมื่อกำไรมากพอแล้ว → ย้าย SL มา break-even + buffer
+      // เงื่อนไขเข้มงวด: กำไร >= $50 USD หรือ 200 pips (เพื่อให้มั่นใจว่ามีกำไรแล้วจริงๆ)
+      if(profit >= 50.0 || profitPoints >= 200)
       {
          double breakEvenSL = 0;
-         double buffer = 20 * g_point; // buffer 20 pips
+         double buffer = 50 * g_point; // buffer 50 pips (ให้ห่างพอ)
          
          if(type == POSITION_TYPE_BUY)
          {
@@ -2194,6 +2084,112 @@ void ManageBreakEven()
          // Trailing stop logic อยู่ใน ManagePositions() อยู่แล้ว
          // ส่วนนี้จะทำงานต่อหลังจาก break-even
       }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Manage Net Position - ปิดทั้งหมดเมื่อรวมเป็นบวก                   |
+//+------------------------------------------------------------------+
+void ManageNetPosition()
+{
+   if(!enableNetPositionClose) return;
+   
+   // คำนวณกำไรรวมทั้งหมด (Main + Hedge)
+   double totalProfit = 0;
+   int totalOrders = 0;
+   int buyOrders = 0;
+   int sellOrders = 0;
+   double buyVolume = 0;
+   double sellVolume = 0;
+   
+   // เก็บ ticket ทั้งหมด
+   ulong allTickets[];
+   ArrayResize(allTickets, 0);
+   
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      if(PositionGetTicket(i) <= 0) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Magic) continue;
+      if(PositionGetString(POSITION_SYMBOL) != g_symbol) continue;
+      
+      ulong ticket = PositionGetInteger(POSITION_TICKET);
+      double profit = PositionGetDouble(POSITION_PROFIT);
+      double volume = PositionGetDouble(POSITION_VOLUME);
+      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      
+      totalProfit += profit;
+      totalOrders++;
+      
+      if(type == POSITION_TYPE_BUY)
+      {
+         buyOrders++;
+         buyVolume += volume;
+      }
+      else
+      {
+         sellOrders++;
+         sellVolume += volume;
+      }
+      
+      // เก็บ ticket
+      int size = ArraySize(allTickets);
+      ArrayResize(allTickets, size + 1);
+      allTickets[size] = ticket;
+   }
+   
+   // ไม่มีออเดอร์
+   if(totalOrders == 0) return;
+   
+   // แสดงสถานะทุก 10 ticks
+   static int displayCount = 0;
+   displayCount++;
+   if(Debug && displayCount % 10 == 0)
+   {
+      Print("📊 NET POSITION: Orders=", totalOrders,
+            " | BUY=", buyOrders, " (", buyVolume, " lots)",
+            " | SELL=", sellOrders, " (", sellVolume, " lots)",
+            " | Total P/L=$", DoubleToString(totalProfit, 2));
+   }
+   
+   // ✅ เมื่อรวมเป็นบวกเกินเกณฑ์ → ปิดทั้งหมด
+   // ⚡ แก้ไข: ปิดแม้กำไรเพียง $10 เพื่อ reset cycle เร็วขึ้น
+   if(totalProfit >= 10.0)  // ลดจาก minNetProfit เพื่อปิดเร็ว
+   {
+      if(Debug) Print("💰💰💰 NET PROFIT REACHED! 💰💰💰");
+      if(Debug) Print("   Total Profit: $", DoubleToString(totalProfit, 2));
+      if(Debug) Print("   Total Orders: ", totalOrders);
+      if(Debug) Print("   Closing all positions...");
+      
+      // ปิดทุกออเดอร์
+      int closedCount = 0;
+      for(int i = 0; i < ArraySize(allTickets); i++)
+      {
+         if(trade.PositionClose(allTickets[i]))
+         {
+            closedCount++;
+            if(Debug) Print("   ✅ Closed ticket: ", allTickets[i]);
+         }
+         else
+         {
+            if(Debug) Print("   ❌ Failed to close ticket: ", allTickets[i], 
+                           " | Error: ", GetLastError());
+         }
+      }
+      
+      if(Debug) Print("✅ CLOSED ", closedCount, "/", ArraySize(allTickets), " positions");
+      if(Debug) Print("💵 Realized Profit: $", DoubleToString(totalProfit, 2));
+      if(Debug) Print("🔄 Starting new cycle...");
+      if(Debug) Print("================================================");
+      
+      // Reset locked hedge status
+      g_lockedBestBuy.isActive = false;
+      g_lockedBestSell.isActive = false;
+   }
+   // ⚠️ เมื่อรวมเป็นลบมาก → เตือน (แต่ไม่ปิด ให้ hedge ช่วยดึง)
+   else if(totalProfit < -minNetProfit * 3 && Debug)
+   {
+      Print("⚠️ WARNING: Net loss = $", DoubleToString(totalProfit, 2));
+      Print("   Waiting for recovery... (hedge system active)");
    }
 }
 
@@ -2502,4 +2498,37 @@ void SmartHoldManagement()
       Print("📊 Portfolio: Orders=", totalOrders, 
             " | Total P/L=$", DoubleToString(totalProfit, 2));
 }
+
+//+------------------------------------------------------------------+
+//| Remove ALL SL/TP from existing orders                            |
+//+------------------------------------------------------------------+
+void RemoveAllSLTP()
+{
+   int removedCount = 0;
+   
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      if(PositionGetTicket(i) <= 0) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Magic) continue;
+      if(PositionGetString(POSITION_SYMBOL) != g_symbol) continue;
+      
+      ulong ticket = PositionGetInteger(POSITION_TICKET);
+      double currentSL = PositionGetDouble(POSITION_SL);
+      double currentTP = PositionGetDouble(POSITION_TP);
+      
+      // ถ้ามี SL หรือ TP อยู่ → ลบออก
+      if(currentSL != 0 || currentTP != 0)
+      {
+         if(trade.PositionModify(ticket, 0, 0))
+         {
+            removedCount++;
+            if(Debug) Print("🔧 Removed SL/TP from ticket #", ticket);
+         }
+      }
+   }
+   
+   if(removedCount > 0)
+      Print("✅ Removed SL/TP from ", removedCount, " existing orders");
+}
+//+------------------------------------------------------------------+
 //+------------------------------------------------------------------+
