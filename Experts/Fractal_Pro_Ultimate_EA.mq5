@@ -186,12 +186,7 @@ struct TradeStats
 };
 TradeStats stats;
 
-//--- Performance Tracking
-int total_trades = 0;
-int winning_trades = 0;
-int losing_trades = 0;
-double total_profit = 0;
-double total_loss = 0;  // Track total losses separately
+//--- Performance Tracking (Additional metrics not in struct)
 double estimated_commission = 0;  // Track commission costs
 int hedges_triggered = 0;
 int pauses_triggered = 0;
@@ -289,9 +284,9 @@ void OnDeinit(const int reason)
         DeleteDashboard();
     
     Print("📊 Final Statistics:");
-    Print("   Total Trades: ", total_trades);
-    Print("   Winning: ", winning_trades, " | Losing: ", losing_trades);
-    Print("   Total Profit: ", total_profit);
+    Print("   Total Trades: ", stats.total_trades);
+    Print("   Winning: ", stats.winning_trades, " | Losing: ", stats.losing_trades);
+    Print("   Total Profit: ", stats.total_profit);
     Print("   Hedges Triggered: ", hedges_triggered);
     Print("   Pauses Triggered: ", pauses_triggered);
     Print("   Max DD Reached: ", max_dd_reached);
@@ -597,32 +592,49 @@ double GetAverageVolume()
 //| SECTION 7: SIGNAL DETECTION                                      |
 //+------------------------------------------------------------------+
 
-void CheckSignals()
+//--- Helper function to count positions
+int CountMyPositions()
 {
-    //--- Static variables for warning throttling
-    static datetime last_max_warning = 0;
-    static datetime last_loss_warning = 0;
-    
-    //--- CAPITAL PROTECTION: Check max positions limit
-    int current_positions = 0;
-    for(int i = 0; i < PositionsTotal(); i++)
+    int count = 0;
+    int total = PositionsTotal();
+    for(int i = 0; i < total; i++)
     {
         if(PositionSelectByIndex(i))
         {
             if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
                PositionGetInteger(POSITION_MAGIC) == MagicNumber)
             {
-                current_positions++;
+                count++;
             }
         }
     }
+    return count;
+}
+
+void CheckSignals()
+{
+    //--- Local variables
+    MqlRates rates[];
+    double current_price;
+    int trend;
+    bool upper_fractal_found, lower_fractal_found;
+    datetime upper_fractal_time, lower_fractal_time;
+    bool ma_bull_cross, ma_bear_cross, price_near_ma_buy, price_near_ma_sell;
+    int check_up, check_low;
     
-    if(current_positions >= MaxOpenPositions)
+    //--- Static variables for warning throttling
+    static datetime last_max_warning = 0;
+    static datetime last_loss_warning = 0;
+    
+    //--- CAPITAL PROTECTION: Check max positions limit
+    int pos_count = CountMyPositions();
+    
+    if(pos_count >= MaxOpenPositions)
     {
         // Don't log every tick, only when signal would have fired
         if(TimeCurrent() - last_max_warning > 3600) // Show once per hour
         {
-            Print("⚠️ MAX POSITIONS REACHED: ", current_positions, " / ", MaxOpenPositions);
+            Print("⚠️ MAX POSITIONS REACHED: ", pos_count, " / ", MaxOpenPositions);
             Print("   Waiting for existing positions to close...");
             last_max_warning = TimeCurrent();
         }
@@ -643,15 +655,14 @@ void CheckSignals()
     }
     
     //--- Get current price
-    MqlRates rates[];
     ArraySetAsSeries(rates, true);
     if(CopyRates(_Symbol, _Period, 0, 3, rates) < 3)
         return;
     
-    double current_price = rates[0].close;
+    current_price = rates[0].close;
     
     //--- Determine trend (SIMPLIFIED - Only MA position matters!)
-    int trend = 0; // 0=neutral, 1=up, -1=down
+    trend = 0; // 0=neutral, 1=up, -1=down
     
     if(UseTrendFilter)
     {
@@ -685,40 +696,44 @@ void CheckSignals()
     last_trend = trend;
     
     //--- Check for upper fractal (sell signal)
-    bool upper_fractal_found = false;
-    datetime upper_fractal_time = 0;
-    for(int i = 1; i < 10; i++)
+    upper_fractal_found = false;
+    upper_fractal_time = 0;
+    check_up = 1;
+    
+    while(check_up < 10 && !upper_fractal_found)
     {
-        if(fractal_upper[i] != EMPTY_VALUE && fractal_upper[i] > 0)
+        if(fractal_upper[check_up] != EMPTY_VALUE && fractal_upper[check_up] > 0)
         {
             upper_fractal_found = true;
-            upper_fractal_time = iTime(_Symbol, _Period, i);
-            break;
+            upper_fractal_time = iTime(_Symbol, _Period, check_up);
         }
+        check_up++;
     }
     
     //--- Check for lower fractal (buy signal)
-    bool lower_fractal_found = false;
-    datetime lower_fractal_time = 0;
-    for(int i = 1; i < 10; i++)
+    lower_fractal_found = false;
+    lower_fractal_time = 0;
+    check_low = 1;
+    
+    while(check_low < 10 && !lower_fractal_found)
     {
-        if(fractal_lower[i] != EMPTY_VALUE && fractal_lower[i] > 0)
+        if(fractal_lower[check_low] != EMPTY_VALUE && fractal_lower[check_low] > 0)
         {
             lower_fractal_found = true;
-            lower_fractal_time = iTime(_Symbol, _Period, i);
-            break;
+            lower_fractal_time = iTime(_Symbol, _Period, check_low);
         }
+        check_low++;
     }
     
     //--- Additional simple signals (MA cross and price pullback)
     
     // Detect MA crossover (compare previous bar vs current bar)
-    bool ma_bull_cross = (ma_fast_buffer[2] <= ma_slow_buffer[2] && ma_fast_buffer[1] > ma_slow_buffer[1]);
-    bool ma_bear_cross = (ma_fast_buffer[2] >= ma_slow_buffer[2] && ma_fast_buffer[1] < ma_slow_buffer[1]);
+    ma_bull_cross = (ma_fast_buffer[2] <= ma_slow_buffer[2] && ma_fast_buffer[1] > ma_slow_buffer[1]);
+    ma_bear_cross = (ma_fast_buffer[2] >= ma_slow_buffer[2] && ma_fast_buffer[1] < ma_slow_buffer[1]);
     
     // Price pullback to MA - MORE STRICT: must be VERY close
-    bool price_near_ma_buy = (MathAbs(rates[0].low - ma_fast_buffer[0]) <= market.current_atr * 0.3); // Tighter: 0.3 ATR (was 0.5)
-    bool price_near_ma_sell = (MathAbs(rates[0].high - ma_fast_buffer[0]) <= market.current_atr * 0.3); // Tighter: 0.3 ATR (was 0.5)
+    price_near_ma_buy = (MathAbs(rates[0].low - ma_fast_buffer[0]) <= market.current_atr * 0.3); // Tighter: 0.3 ATR (was 0.5)
+    price_near_ma_sell = (MathAbs(rates[0].high - ma_fast_buffer[0]) <= market.current_atr * 0.3); // Tighter: 0.3 ATR (was 0.5)
     
     // Strong breakout signals (price crosses MA with momentum)
     bool price_break_up = (rates[1].close <= ma_fast_buffer[1] && rates[0].close > ma_fast_buffer[0]);
@@ -1124,8 +1139,9 @@ void CheckBasketProfit(int pos_index)
         positions[pos_index].ticket = 0;
         positions[pos_index].has_hedge = false;
         
-        total_profit += combined_profit;
-        winning_trades++;
+        stats.total_profit += combined_profit;
+        stats.winning_trades++;
+        stats.total_trades++;
     }
 }
 
@@ -1246,8 +1262,9 @@ void CheckTrailingStop(int pos_index)
             Print("   Profit: ", current_profit);
             ClosePosition(positions[pos_index].ticket, "TRAILING_STOP");
             positions[pos_index].ticket = 0;
-            total_profit += current_profit;
-            winning_trades++;
+            stats.total_profit += current_profit;
+            stats.winning_trades++;
+            stats.total_trades++;
         }
     }
     else // SELL
@@ -1269,8 +1286,9 @@ void CheckTrailingStop(int pos_index)
             Print("   Profit: ", current_profit);
             ClosePosition(positions[pos_index].ticket, "TRAILING_STOP");
             positions[pos_index].ticket = 0;
-            total_profit += current_profit;
-            winning_trades++;
+            stats.total_profit += current_profit;
+            stats.winning_trades++;
+            stats.total_trades++;
         }
     }
 }
@@ -1417,7 +1435,7 @@ ulong OpenPosition(ENUM_POSITION_TYPE pos_type, double lot, bool ichimoku_confir
     //--- Track commission
     estimated_commission += CommissionPerLot * lot;
     
-    total_trades++;
+    stats.total_trades++;
     return result.order;
 }
 
@@ -1483,23 +1501,15 @@ void ClosePosition(ulong ticket, string reason)
     }
     else
     {
-        //--- Update statistics (BOTH old and new system)
+        //--- Update statistics
         if(position_profit > 0)
         {
-            winning_trades++;
-            total_profit += position_profit;
-            
-            // Update new stats
             stats.winning_trades++;
             stats.total_profit += position_profit;
             stats.consecutive_losses = 0; // Reset losing streak
         }
         else if(position_profit < 0)
         {
-            losing_trades++;
-            total_loss += MathAbs(position_profit);
-            
-            // Update new stats
             stats.losing_trades++;
             stats.total_loss += MathAbs(position_profit);
             stats.consecutive_losses++; // Increment losing streak
@@ -1784,8 +1794,8 @@ void UpdateDashboard()
     color recovery_color = recovery_mode ? clrOrange : DashboardTextColor;
     UpdateLabel(prefix + "RecoveryMode", "Recovery Mode: " + recovery_text, recovery_color);
     
-    color loss_color = total_loss > 0 ? clrRed : DashboardTextColor;
-    UpdateLabel(prefix + "TotalLoss", "Total Loss: -" + DoubleToString(total_loss, 2), loss_color);
+    color loss_color = stats.total_loss > 0 ? clrRed : DashboardTextColor;
+    UpdateLabel(prefix + "TotalLoss", "Total Loss: -" + DoubleToString(stats.total_loss, 2), loss_color);
     
     double current_balance = AccountInfoDouble(ACCOUNT_BALANCE);
     double net_balance = current_balance - initial_balance;
@@ -1803,14 +1813,14 @@ void UpdateDashboard()
     UpdateLabel(prefix + "Commission", "Est. Commission: -" + DoubleToString(estimated_commission, 2), clrGray);
     
     //--- Statistics
-    UpdateLabel(prefix + "TotalTrades", "Total Trades: " + IntegerToString(total_trades), DashboardTextColor);
+    UpdateLabel(prefix + "TotalTrades", "Total Trades: " + IntegerToString(stats.total_trades), DashboardTextColor);
     
-    double win_rate = total_trades > 0 ? (double)winning_trades / total_trades * 100 : 0;
+    double win_rate = stats.total_trades > 0 ? (double)stats.winning_trades / stats.total_trades * 100 : 0;
     color winrate_color = win_rate > 50 ? clrGreen : (win_rate > 30 ? clrOrange : clrRed);
     UpdateLabel(prefix + "WinRate", "Win Rate: " + DoubleToString(win_rate, 1) + "%", winrate_color);
     
-    color total_profit_color = total_profit > 0 ? clrGreen : (total_profit < 0 ? clrRed : DashboardTextColor);
-    UpdateLabel(prefix + "TotalProfit", "Total Profit: " + DoubleToString(total_profit, 2), total_profit_color);
+    color total_profit_color = stats.total_profit > 0 ? clrGreen : (stats.total_profit < 0 ? clrRed : DashboardTextColor);
+    UpdateLabel(prefix + "TotalProfit", "Total Profit: " + DoubleToString(stats.total_profit, 2), total_profit_color);
     
     UpdateLabel(prefix + "MaxDD", "Max DD: " + DoubleToString(max_dd_reached, 2), 
                 max_dd_reached < MaxDrawdown * 0.7 ? clrRed : DashboardTextColor);

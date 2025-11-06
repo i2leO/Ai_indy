@@ -38,13 +38,21 @@ input int      NRn              = 7;            // NR7/NR10 compression base
 input int      MaxSpreadPoints  = 100;          // hard block (increased for testing)
 
 input group "=== Entry & SL/TP (base) ===";
-input int      SL_Points        = 300;          // fallback SL if zone SL not computed
-input int      TP_Points        = 500;          // fallback TP
+input double   SL_ATR_Mult      = 2.5;          // SL = ATR x multiplier
+input double   TP_ATR_Mult      = 4.0;          // TP = ATR x multiplier (R:R)
+input int      SL_Points        = 500;          // fallback SL (เพิ่มจาก 300)
+input int      TP_Points        = 800;          // fallback TP (เพิ่มจาก 500)
 input bool     UseBE            = true;
-input int      BE_TriggerPts    = 200;
-input int      BE_OffsetPts     = 20;
+input double   BE_TriggerPercent= 50.0;         // ดีด BE เมื่อกำไร 50% ของ TP (แทน points)
+input double   BE_OffsetPercent = 15.0;         // ดีดขึ้น 15% ของ distance (ห่างกว่าเดิม)
 input bool     UseTrailATR      = true;
-input double   TrailATR_Mult    = 2.0;
+input double   TrailATR_Mult    = 2.5;          // เพิ่มจาก 2.0
+input bool     ReopenAfterTP    = true;         // เปิดหาจังหวะใหม่หลังถึง TP
+input int      ReopenWaitBars   = 3;            // รอ 3 bars หลัง TP ก่อนหาจังหวะใหม่
+input bool     CloseOnBiasFlip  = true;         // ปิดออเดอร์เมื่อ EMA ตัดกลับทาง
+input int      BiasFlipLossPts  = 100;          // ปิดถ้าขาดทุน > X points
+input bool     RecoveryMode     = true;         // เปิด Recovery Mode (กลับทิศเมื่อขาดทุน)
+input double   RecoveryLossPct  = 0.5;          // กลับทิศเมื่อขาดทุน > % (วันนี้)
 
 input group "=== Confluence Score Weights (0-100 total=100) ===";
 input int      W_BOS            = 20;
@@ -54,9 +62,9 @@ input int      W_TRENDLINE      = 15;
 input int      W_CANDLE         = 15;
 input int      W_ROUNDNUM       = 10;           // NEW: round number confluence
 input int      W_TL_X_SR        = 10;           // NEW: intersection confluence
-input int      ScoreMin_Trend   = 10;           // ต่ำมากเพื่อทดสอบ
-input int      ScoreMin_Range   = 5;            // ต่ำมากเพื่อทดสอบ
-input int      ScoreMin_BO      = 10;           // ต่ำมากเพื่อทดสอบ
+input int      ScoreMin_Trend   = 35;           // เริ่มจาก 35 (ยืดหยุ่นพอดี)
+input int      ScoreMin_Range   = 30;           // เริ่มจาก 30
+input int      ScoreMin_BO      = 35;           // เริ่มจาก 35
 
 input group "=== Visual/Debug ===";
 input bool     ShowDashboard    = true;
@@ -71,6 +79,8 @@ long    Magic;
 double  Pnt, Pip;
 datetime DayStamp=0;
 double  DayStartEquity=0;
+datetime LastTPTime=0;          // เวลาที่ถึง TP ครั้งล่าสุด
+int     LastTPDirection=0;      // ทิศทางที่ถึง TP (1=BUY, -1=SELL)
 
 // regime enum
 enum RegimeE { REG_RANGE=0, REG_TREND=1, REG_BREAK=2 };
@@ -437,7 +447,7 @@ bool SendOrder(ENUM_ORDER_TYPE type, double sl_pts, double tp_pts){
   return ok; 
 }
 
-// manage BE & ATR trail
+// manage BE & ATR trail (ปรับปรุงใหม่)
 void Manage(){ 
   for(int i = PositionsTotal()-1; i >= 0; i--){ 
     ulong ticket = PositionGetTicket(i);
@@ -445,23 +455,56 @@ void Manage(){
     if(!PositionSelectByTicket(ticket)) continue;
     if(PositionGetString(POSITION_SYMBOL) != Sym) continue; 
     if(PositionGetInteger(POSITION_MAGIC) != Magic) continue; 
+    
     long type = PositionGetInteger(POSITION_TYPE); 
     double price=(type==POSITION_TYPE_BUY)?SymbolInfoDouble(Sym,SYMBOL_BID):SymbolInfoDouble(Sym,SYMBOL_ASK); 
     double open=PositionGetDouble(POSITION_PRICE_OPEN); 
     double sl=PositionGetDouble(POSITION_SL); 
     double tp=PositionGetDouble(POSITION_TP); 
+    
+    // คำนวณกำไรเป็น points และ %
     double profitPts=(type==POSITION_TYPE_BUY)? (price-open)/Pnt : (open-price)/Pnt; 
-    if(UseBE && profitPts>=BE_TriggerPts){ 
-      double newSL=(type==POSITION_TYPE_BUY)? (open+BE_OffsetPts*Pnt):(open-BE_OffsetPts*Pnt); 
-      if((type==POSITION_TYPE_BUY && newSL>sl) || (type==POSITION_TYPE_SELL && newSL<sl)) 
-        Trade.PositionModify(PositionGetInteger(POSITION_TICKET),newSL,tp); 
+    double tpDistance = MathAbs(tp-open)/Pnt;  // ระยะทาง Entry → TP
+    double slDistance = MathAbs(open-sl)/Pnt;  // ระยะทาง Entry → SL
+    double profitPercent = (tpDistance > 0)? (profitPts/tpDistance)*100.0 : 0;
+    
+    // === BREAK-EVEN LOGIC (ใช้ % แทน points) ===
+    if(UseBE && profitPercent >= BE_TriggerPercent){ 
+      // ดีดขึ้น BE_OffsetPercent% ของ distance
+      double offsetPts = slDistance * (BE_OffsetPercent/100.0);
+      double newSL=(type==POSITION_TYPE_BUY)? (open+offsetPts*Pnt):(open-offsetPts*Pnt); 
+      
+      if((type==POSITION_TYPE_BUY && newSL>sl) || (type==POSITION_TYPE_SELL && newSL<sl)){
+        bool modified = Trade.PositionModify(ticket, newSL, tp);
+        if(modified){
+          Print("✓ BE Modified: Profit=",DoubleToString(profitPercent,1),"% NewSL@",DoubleToString(newSL,_Digits)," (+",DoubleToString(offsetPts,0),"pts from entry)");
+        }
+      }
     } 
-    if(UseTrailATR){ 
+    
+    // === TRAILING STOP (ATR-based) ===
+    if(UseTrailATR && profitPercent >= BE_TriggerPercent){ // เริ่ม trail หลังผ่าน BE trigger
       double atr = ATRpts(ADR_Period)*Pnt*TrailATR_Mult; 
       double tsl=(type==POSITION_TYPE_BUY)? (price-atr):(price+atr); 
-      if((type==POSITION_TYPE_BUY && tsl>sl) || (type==POSITION_TYPE_SELL && tsl<sl)) 
-        Trade.PositionModify(PositionGetInteger(POSITION_TICKET),tsl,tp); 
-    } 
+      
+      if((type==POSITION_TYPE_BUY && tsl>sl) || (type==POSITION_TYPE_SELL && tsl<sl)){
+        bool modified = Trade.PositionModify(ticket, tsl, tp);
+        if(modified){
+          Print("✓ Trail Modified: ATR Trail @ ",DoubleToString(tsl,_Digits));
+        }
+      }
+    }
+    
+    // === ตรวจสอบถึง TP (เพื่อเตรียมหาจังหวะใหม่) ===
+    bool nearTP = false;
+    if(type==POSITION_TYPE_BUY) nearTP = (price >= tp - 10*Pnt);  // ใกล้ TP 10 points
+    else nearTP = (price <= tp + 10*Pnt);
+    
+    if(nearTP && ReopenAfterTP){
+      LastTPTime = TimeCurrent();
+      LastTPDirection = (type==POSITION_TYPE_BUY)? 1 : -1;
+      Print(">>> Position near TP! Will look for re-entry after ",ReopenWaitBars," bars");
+    }
   } 
 }
 
@@ -522,35 +565,17 @@ void OnDeinit(const int reason){
 void OnTick(){ 
   if(_Symbol!=Sym) return;
   
-  // ===== TEMPORARY FIX: ปิด OnBar logic เพื่อทดสอบ =====
-  // ทำงานทุก tick แทนที่จะรอ bar ใหม่
-  static int debugTickCount = 0;
-  debugTickCount++;
-  
-  if(debugTickCount == 1) {
-    Print("========== TESTING MODE: Processing EVERY TICK (OnBar logic DISABLED) ==========");
-  }
-  
-  // ทดสอบ: ให้ทำงานทุก 10 ticks แทน
-  if(debugTickCount % 10 != 1) {
-    Manage();
-    return;
-  }
-  
-  Print(">>> Processing tick #",debugTickCount);
-  
-  /* OLD OnBar Logic - DISABLED FOR TESTING
+  // ===== OnBar Logic (ทำงานเมื่อมี bar ใหม่เท่านั้น) =====
   datetime currentBarTime = iTimeSafe(Sym,TF_Exec,0);
   bool isNewBar = (currentBarTime != lastBarTime);
   
   if(!isNewBar) {
-    Manage();
+    Manage(); // อัปเดต BE/Trail ทุก tick
     return;
   }
   
-  Print("========== NEW BAR DETECTED! ==========");
+  Print("========== NEW BAR DETECTED @ ",TimeToString(currentBarTime,TIME_DATE|TIME_MINUTES)," ==========");
   lastBarTime = currentBarTime;
-  */
   
   // DEBUG: ตรวจสอบ Circuit และ Spread
   bool circuitOK = CircuitOK();
@@ -573,39 +598,124 @@ void OnTick(){
   
   Print("    ✓ Passed circuit and spread checks!");
   Manage();
-  Manage();
+  
+  // === ตรวจสอบ Bias กลับทาง (ปิด position ทิศทางเก่า) ===
+  int bias=HTFBias();
+  if(CloseOnBiasFlip){
+    for(int i=PositionsTotal()-1; i>=0; i--){
+      ulong ticket = PositionGetTicket(i);
+      if(ticket<=0) continue;
+      if(!PositionSelectByTicket(ticket)) continue;
+      if(PositionGetString(POSITION_SYMBOL)!=Sym) continue;
+      if(PositionGetInteger(POSITION_MAGIC)!=Magic) continue;
+      
+      long type = PositionGetInteger(POSITION_TYPE);
+      double open = PositionGetDouble(POSITION_PRICE_OPEN);
+      double price = (type==POSITION_TYPE_BUY)? SymbolInfoDouble(Sym,SYMBOL_BID):SymbolInfoDouble(Sym,SYMBOL_ASK);
+      double profitPts = (type==POSITION_TYPE_BUY)? (price-open)/Pnt : (open-price)/Pnt;
+      
+      // ถ้ามี BUY แต่ bias เป็น BEAR (EMA ตัดลง) และขาดทุนเกินกำหนด
+      if(type==POSITION_TYPE_BUY && bias<0 && profitPts < -BiasFlipLossPts){
+        Print("    >>> CLOSE BUY: Bias turned BEAR, Loss=",DoubleToString(profitPts,0),"pts");
+        Trade.PositionClose(ticket);
+        continue;
+      }
+      
+      // ถ้ามี SELL แต่ bias เป็น BULL (EMA ตัดขึ้น) และขาดทุนเกินกำหนด
+      if(type==POSITION_TYPE_SELL && bias>0 && profitPts < -BiasFlipLossPts){
+        Print("    >>> CLOSE SELL: Bias turned BULL, Loss=",DoubleToString(profitPts,0),"pts");
+        Trade.PositionClose(ticket);
+        continue;
+      }
+    }
+  }
+  
+  // === ตรวจสอบ TP Cooldown (ห้ามเข้าซ้ำทางเดิมทันที) ===
+  if(ReopenAfterTP && LastTPTime > 0){
+    int barsSinceTP = Bars(Sym, TF_Exec, LastTPTime, TimeCurrent()) - 1;
+    if(barsSinceTP < ReopenWaitBars){
+      Print("    ⏸ TP Cooldown active: ",barsSinceTP,"/",ReopenWaitBars," bars passed. Waiting...");
+      Comment("TP Cooldown: Waiting ",ReopenWaitBars-barsSinceTP," more bars before re-entry");
+      UpdateDashboard(gRegime,0,0);
+      return;
+    } else {
+      Print("    ✓ TP Cooldown passed (",barsSinceTP," bars). Ready for new entry");
+      LastTPTime = 0;  // รีเซ็ต
+      LastTPDirection = 0;
+    }
+  }
+  
   // classify regime
   RegimeE prev=gRegime; 
   gRegime=Classify(prev);
-  int bias=HTFBias();
+  // bias ถูกประกาศไปแล้วด้านบน (บรรทัด ~619)
   bool bullBias=(bias>0); 
   bool bearBias=(bias<0);
+  
+  // === RECOVERY MODE: กลับทิศเมื่อขาดทุน ===
+  double todayLoss = TodayLossPct();
+  if(RecoveryMode && todayLoss > RecoveryLossPct){
+    // ถ้าขาดทุนเกิน threshold → บังคับกลับ bias
+    if(bias > 0){
+      bias = -1;  // BULL → BEAR
+      bullBias = false;
+      bearBias = true;
+      Print("    >>> RECOVERY MODE: Today Loss=",DoubleToString(todayLoss,2),"% → Force BEAR bias");
+    } else if(bias < 0){
+      bias = 1;   // BEAR → BULL
+      bullBias = true;
+      bearBias = false;
+      Print("    >>> RECOVERY MODE: Today Loss=",DoubleToString(todayLoss,2),"% → Force BULL bias");
+    }
+  }
 
-  // === Detect zones (แบบง่ายสำหรับทดสอบ) ===
+  // === ตรวจสอบ Position ที่มีอยู่ และ Bias ===
+  bool hasBuyPos = false, hasSellPos = false;
+  for(int i=0; i<PositionsTotal(); i++){
+    ulong ticket = PositionGetTicket(i);
+    if(ticket<=0) continue;
+    if(!PositionSelectByTicket(ticket)) continue;
+    if(PositionGetString(POSITION_SYMBOL)!=Sym) continue;
+    if(PositionGetInteger(POSITION_MAGIC)!=Magic) continue;
+    long type = PositionGetInteger(POSITION_TYPE);
+    if(type==POSITION_TYPE_BUY) hasBuyPos=true;
+    if(type==POSITION_TYPE_SELL) hasSellPos=true;
+  }
+  
+  // === Detect zones (ใช้ logic จริง) ===
   double obTop=0,obBot=0,fvgTop=0,fvgBot=0; 
   bool hasOB=false, hasFVG=false; 
   bool bullEntry=false, bearEntry=false;
   
-  // ทดสอบ: บังคับให้เข้า order ทุกครั้ง (เพื่อหาสาเหตุ)
-  bullEntry = true;  // บังคับให้มี bullEntry เสมอ
-  bearEntry = false; // ปิด bearEntry ก่อน
+  // กฎสำคัญ: ห้ามเปิดทิศทางซ้ำ ถ้ามี position อยู่แล้ว
+  // แต่ยอมให้ hedge (มีทั้ง BUY+SELL) ถ้า bias กลับทาง
   
-  // เก็บ logic เดิมไว้เป็น comment
-  /*
   if(gRegime==REG_TREND){
-     if(bullBias || bias==0){ // ยอมรับ NEUTRAL ด้วย
+     // TREND: ต้องมี bias ชัดเจน + มี OB/FVG
+     if(bullBias){ 
        hasFVG=FindFVG(20,true,fvgTop,fvgBot); 
        hasOB=FindOB(30,true,obTop,obBot); 
-       bullEntry=(hasFVG||hasOB||bias>0); // ให้เข้าได้ถ้ามี bias บวก
+       bullEntry=(hasFVG||hasOB) && !hasBuyPos; // ห้ามซ้ำ BUY
        if(bullEntry && (hasOB||hasFVG)) DrawRect("Z_BULL", (hasOB?obTop:fvgTop), (hasOB?obBot:fvgBot), ColTrend); 
      }
-     if(bearBias || bias==0){ // ยอมรับ NEUTRAL ด้วย
+     if(bearBias){ 
        bool fz=FindFVG(20,false,fvgTop,fvgBot); 
        bool oz=FindOB(30,false,obTop,obBot); 
        hasFVG=fz; hasOB=oz; 
-       bearEntry=(fz||oz||bias<0); // ให้เข้าได้ถ้ามี bias ลบ
+       bearEntry=(fz||oz) && !hasSellPos; // ห้ามซ้ำ SELL
        if(bearEntry && (hasOB||hasFVG)) DrawRect("Z_BEAR", (hasOB?obTop:fvgTop), (hasOB?obBot:fvgBot), ColTrend); 
      }
+     
+     // Hedge case: ถ้ามี BUY แต่ bias กลับเป็น BEAR
+     if(hasBuyPos && bearBias && (hasFVG||hasOB)){
+       bearEntry = true; // ยอมให้เปิด SELL hedge
+       Print("    >>> HEDGE SIGNAL: Have BUY but bias turned BEAR");
+     }
+     if(hasSellPos && bullBias && (FindFVG(20,true,fvgTop,fvgBot)||FindOB(30,true,obTop,obBot))){
+       bullEntry = true; // ยอมให้เปิด BUY hedge
+       Print("    >>> HEDGE SIGNAL: Have SELL but bias turned BULL");
+     }
+     
   } else if(gRegime==REG_RANGE){
      int hi1,hi2,lo1,lo2; 
      if(LastSwings(100,hi1,hi2,lo1,lo2)){
@@ -613,20 +723,20 @@ void OnTick(){
         double bot=iLowSafe(Sym,TF_Exec,lo1); 
         DrawRect("Z_RANGE",top,bot,ColRange);
         double p=SymbolInfoDouble(Sym,SYMBOL_BID); 
-        bullEntry=(p<=bot+(top-bot)*0.3); // เพิ่ม zone จาก 20% เป็น 30%
-        bearEntry=(p>=top-(top-bot)*0.3);
+        bullEntry=(p<=bot+(top-bot)*0.3) && !hasBuyPos;
+        bearEntry=(p>=top-(top-bot)*0.3) && !hasSellPos;
      } else {
         // ถ้าหา swing ไม่เจอ ให้ดูจาก bias
-        if(bias>0) bullEntry=true;
-        if(bias<0) bearEntry=true;
+        if(bias>0 && !hasBuyPos) bullEntry=true;
+        if(bias<0 && !hasSellPos) bearEntry=true;
      }
+     
   } else { // REG_BREAK
      bool bosU=HasBOS(true);
      bool bosD=HasBOS(false); 
-     if(bosU||bias>0) bullEntry=true; // ง่ายขึ้น
-     if(bosD||bias<0) bearEntry=true;
+     if((bosU||bias>0) && !hasBuyPos) bullEntry=true;
+     if((bosD||bias<0) && !hasSellPos) bearEntry=true;
   }
-  */
 
   // === Extra confluences specific to "โค้ช" style (TL ∩ SR + Round Numbers) ===
   double tlDistPts=0,srLevel=0; 
@@ -666,46 +776,61 @@ void OnTick(){
   double slPts=SL_Points, tpPts=TP_Points;
 
   if(bullEntry){ 
-    // ทดสอบ: บังคับให้ score = 100 และข้าม scoreMin check
-    score = 100; // บังคับ score สูงสุด
-    if(MyOpenCount()<MaxPositions){ 
-      sig=1; 
-      Print(">>> FORCED BUY SIGNAL: Testing order execution");
-    } 
-    
-    /*
-    // Logic เดิม
-    bool hasOBFVG=(hasOB||hasFVG||true); // ให้ผ่านเสมอในการทดสอบ
+    bool hasOBFVG=(hasOB||hasFVG);
     bool hasBOS_check=(gRegime==REG_TREND? hasBOSbull : (gRegime==REG_BREAK? hasBOSbull : true)); 
     score = ConfluenceScore(true,hasBOS_check,hasOBFVG,fibOKbull,true,candleOKbull,roundOKbull,tlxsrBull); 
     if(score>=scoreMin && MyOpenCount()<MaxPositions){ 
       sig=1; 
+      Print(">>> BUY SIGNAL: Score=",score,"/",scoreMin," Regime=",EnumToString(gRegime));
     }
-    */
   }
   if(bearEntry && sig==0){ 
-    bool hasOBFVG=(hasOB||hasFVG||true); // ให้ผ่านเสมอในการทดสอบ
+    bool hasOBFVG=(hasOB||hasFVG);
     bool hasBOS_check=(gRegime==REG_TREND? hasBOSbear : (gRegime==REG_BREAK? hasBOSbear : true)); 
     score = ConfluenceScore(false,hasBOS_check,hasOBFVG,fibOKbear,true,candleOKbear,roundOKbear,tlxsrBear); 
     if(score>=scoreMin && MyOpenCount()<MaxPositions){ 
       sig=-1; 
+      Print(">>> SELL SIGNAL: Score=",score,"/",scoreMin," Regime=",EnumToString(gRegime));
     } 
   }
 
-  // === Targeting: TP to next round number or opposite trendline ===
+  // === Targeting: SL/TP with ATR-based calculation ===
   if(sig!=0){ 
     double atrp = ATRpts(ADR_Period); 
     double price=SymbolInfoDouble(Sym,(sig>0?SYMBOL_ASK:SYMBOL_BID));
+    
+    // คำนวณ SL จาก ATR (fallback = SL_Points)
+    double atrSL = atrp * SL_ATR_Mult;
+    slPts = (atrSL > 0 && atrSL < 10000)? atrSL : SL_Points;
+    
+    // ถ้ามี OB/FVG ใช้เป็น reference เพิ่มเติม
     if(hasOB||hasFVG){ 
       double zT=(hasOB?obTop:fvgTop);
       double zB=(hasOB?obBot:fvgBot); 
-      if(sig>0) slPts=(price - zB)/Pnt; 
-      else slPts=(zT - price)/Pnt; 
+      double zoneSL = (sig>0)? (price-zB)/Pnt : (zT-price)/Pnt;
+      if(zoneSL > 0 && zoneSL < slPts*1.5){
+        slPts = zoneSL;  // ใช้ zone ถ้าใกล้กว่า
+      }
     }
-    // prefer RR>=1.5 and snap TP to next round number
-    double rn = MathRound(price/step + (sig>0? 1:-1))*step; 
-    double tpPrice = rn; 
-    tpPts = MathMax((int)(slPts*1.5), (int)(MathAbs(tpPrice-price)/Pnt));
+    
+    // คำนวณ TP จาก ATR (fallback = TP_Points)
+    double atrTP = atrp * TP_ATR_Mult;
+    tpPts = (atrTP > 0 && atrTP < 10000)? atrTP : TP_Points;
+    
+    // ตรวจสอบ R:R ratio (ต้อง >= 1.5)
+    if(tpPts < slPts*1.5){
+      tpPts = (int)(slPts * 1.5);
+    }
+    
+    // Snap TP to next round number (optional enhancement)
+    double tpPrice = price + (sig>0? tpPts*Pnt : -tpPts*Pnt);
+    double rn = MathRound(tpPrice/step) * step;
+    double rnPts = MathAbs(rn-price)/Pnt;
+    if(rnPts > slPts*1.3 && rnPts < tpPts*1.2){
+      tpPts = rnPts;  // ใช้ round number ถ้าใกล้เคียง
+    }
+    
+    Print(">>> SL/TP Calculation: ATR=",DoubleToString(atrp,1)," SL=",DoubleToString(slPts,0),"pts (x",SL_ATR_Mult,") TP=",DoubleToString(tpPts,0),"pts (x",TP_ATR_Mult,") R:R=",DoubleToString(tpPts/slPts,2));
   }
 
   // Debug info - แสดงรายละเอียดทุกอย่าง

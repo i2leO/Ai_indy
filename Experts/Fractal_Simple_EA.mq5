@@ -9,7 +9,7 @@
 #property strict
 
 //--- Input parameters
-input double   LotSize = 0.01;        // Lot size
+input double   LotSize = 0.1;        // Lot size
 input int      MagicNumber = 345678;  // Magic number
 input string   TradeComment = "Fractal Simple EA"; // Trade comment
 
