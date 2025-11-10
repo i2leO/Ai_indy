@@ -22,7 +22,8 @@ input string   TradeComment = "FiboCircle_EA";        // Trade Comment
 //| Input Parameters - Fibonacci Circle Settings                     |
 //+------------------------------------------------------------------+
 input group "=== Fibonacci Circle Settings ==="
-input int      LookbackDays = 15;                     // Lookback Period (Days)
+input int      SwingLookback = 100;                   // Swing Detection Lookback Bars
+input int      SwingStrength = 5;                     // Swing Strength (Fractal Period)
 input bool     DrawFiboCircles = true;               // Draw Fibo Circles on Chart
 input color    FiboCircleColor = clrDodgerBlue;      // Fibo Circle Color
 
@@ -118,7 +119,11 @@ double   lowPrice = 0;
 double   fiboCenter = 0;
 double   fiboRange = 0;
 datetime lastBarTime = 0;
-int      totalBars = 0;
+datetime swingHighTime = 0;   // Time when swing high was formed
+datetime swingLowTime = 0;    // Time when swing low was formed
+int      swingHighBar = 0;    // Bar index of swing high
+int      swingLowBar = 0;     // Bar index of swing low
+bool     setupValid = false;  // Is current Fibo setup valid?
 
 // Fibo Circle Prices
 double fiboPrice_0236 = 0;
@@ -158,11 +163,8 @@ int OnInit()
    trade.SetDeviationInPoints(50);
    trade.SetTypeFilling(ORDER_FILLING_FOK);
    
-   // Calculate lookback bars
-   totalBars = LookbackDays * 24 * 4; // M15 = 4 bars per hour
-   
    Print("FiboCircle EA Initialized Successfully!");
-   Print("Lookback: ", LookbackDays, " days (", totalBars, " bars on M15)");
+   Print("Swing Detection: Lookback=", SwingLookback, " bars, Strength=", SwingStrength);
    Print("BUY Entry: Fibo ", BuyEntryLevel*100, "% | SELL Entry: Fibo ", SellEntryLevel*100, "%");
    Print("TP Level: Fibo ", TPFiboLevel*100, "%");
    Print("RSI Filter: ", UseRSIFilter ? "Enabled" : "Disabled");
@@ -241,18 +243,75 @@ void OnTick()
 //+------------------------------------------------------------------+
 void UpdateFibonacciCircles()
 {
-   // Find High and Low in lookback period
-   int startBar = 1; // Start from bar 1 (closed bar)
-   int endBar = MathMin(totalBars, iBars(_Symbol, PERIOD_CURRENT) - 1);
-   
-   if(endBar < 10)
+   // Find Swing High and Swing Low using Fractal method
+   int barsAvailable = iBars(_Symbol, PERIOD_CURRENT);
+   if(barsAvailable < SwingLookback + SwingStrength * 2)
    {
-      Print("Not enough bars for calculation");
+      Print("Not enough bars for swing detection");
       return;
    }
    
-   highPrice = iHigh(_Symbol, PERIOD_CURRENT, iHighest(_Symbol, PERIOD_CURRENT, MODE_HIGH, endBar, startBar));
-   lowPrice = iLow(_Symbol, PERIOD_CURRENT, iLowest(_Symbol, PERIOD_CURRENT, MODE_LOW, endBar, startBar));
+   // Search for Swing High and Swing Low in lookback period
+   double currentHigh = 0;
+   double currentLow = DBL_MAX;
+   int highBar = -1;
+   int lowBar = -1;
+   
+   // Start from SwingStrength bars back to avoid incomplete fractals
+   for(int i = SwingStrength; i < SwingLookback; i++)
+   {
+      double high = iHigh(_Symbol, PERIOD_CURRENT, i);
+      double low = iLow(_Symbol, PERIOD_CURRENT, i);
+      
+      // Check if this is a Swing High (Fractal High)
+      if(IsSwingHigh(i, SwingStrength))
+      {
+         if(high > currentHigh)
+         {
+            currentHigh = high;
+            highBar = i;
+         }
+      }
+      
+      // Check if this is a Swing Low (Fractal Low)
+      if(IsSwingLow(i, SwingStrength))
+      {
+         if(low < currentLow)
+         {
+            currentLow = low;
+            lowBar = i;
+         }
+      }
+   }
+   
+   // Validate swing points found
+   if(highBar == -1 || lowBar == -1 || currentHigh <= currentLow)
+   {
+      if(EnableDebug) Print("No valid swing points found. High:", currentHigh, " Low:", currentLow);
+      setupValid = false;
+      return;
+   }
+   
+   // Update only if swing points changed significantly
+   bool needUpdate = false;
+   if(highPrice != currentHigh || lowPrice != currentLow)
+   {
+      needUpdate = true;
+      
+      highPrice = currentHigh;
+      lowPrice = currentLow;
+      swingHighBar = highBar;
+      swingLowBar = lowBar;
+      swingHighTime = iTime(_Symbol, PERIOD_CURRENT, highBar);
+      swingLowTime = iTime(_Symbol, PERIOD_CURRENT, lowBar);
+      
+      if(EnableDebug)
+      {
+         Print("=== NEW FIBONACCI SETUP ===");
+         Print("Swing High: ", highPrice, " at bar ", highBar, " (", swingHighTime, ")");
+         Print("Swing Low: ", lowPrice, " at bar ", lowBar, " (", swingLowTime, ")");
+      }
+   }
    
    // Calculate Fibo parameters
    fiboRange = highPrice - lowPrice;
@@ -260,12 +319,14 @@ void UpdateFibonacciCircles()
    
    if(fiboRange <= 0)
    {
-      Print("Invalid Fibo range!");
+      if(EnableDebug) Print("Invalid Fibo range!");
+      setupValid = false;
       return;
    }
    
+   setupValid = true;
+   
    // Calculate Fibonacci Circle prices
-   // For uptrend (from low to high)
    fiboPrice_0236 = lowPrice + fiboRange * 0.236;
    fiboPrice_0382 = lowPrice + fiboRange * 0.382;
    fiboPrice_0500 = lowPrice + fiboRange * 0.500;
@@ -277,16 +338,13 @@ void UpdateFibonacciCircles()
    fiboPrice_2000 = lowPrice + fiboRange * 2.000;
    fiboPrice_2618 = lowPrice + fiboRange * 2.618;
    
-   // Set entry and exit prices based on Fibonacci levels
-   // BUY: Enter when price retraces to lower Fibo levels (Support)
-   // SELL: Enter when price rallies to upper Fibo levels (Resistance)
-   
-   entryPriceLow = lowPrice + fiboRange * BuyEntryLevel;   // BUY entry (23.6% or 38.2%)
-   entryPriceHigh = lowPrice + fiboRange * SellEntryLevel; // SELL entry (78.6% or 100%)
+   // Set entry and exit prices
+   entryPriceLow = lowPrice + fiboRange * BuyEntryLevel;   // BUY entry
+   entryPriceHigh = lowPrice + fiboRange * SellEntryLevel; // SELL entry
    
    // TP levels
-   tpPriceLow = lowPrice + fiboRange * TPFiboLevel;    // TP for BUY (61.8%)
-   tpPriceHigh = lowPrice + fiboRange * TPFiboLevel;   // TP for SELL (61.8%)
+   tpPriceLow = lowPrice + fiboRange * TPFiboLevel;    // TP for BUY
+   tpPriceHigh = lowPrice + fiboRange * TPFiboLevel;   // TP for SELL
    
    // Set SL prices
    if(UseFiboSL)
@@ -294,6 +352,62 @@ void UpdateFibonacciCircles()
       slPriceLow = lowPrice - fiboRange * 0.05;        // 5% below low
       slPriceHigh = highPrice + fiboRange * 0.05;      // 5% above high
    }
+   
+   if(needUpdate && EnableDebug)
+   {
+      Print("Entry BUY: ", entryPriceLow, " (", BuyEntryLevel*100, "%)");
+      Print("Entry SELL: ", entryPriceHigh, " (", SellEntryLevel*100, "%)");
+      Print("TP: ", tpPriceLow, " (61.8%)");
+      Print("Range: ", fiboRange, " (", fiboRange/_Point, " points)");
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Check if bar is Swing High (Fractal High)                        |
+//+------------------------------------------------------------------+
+bool IsSwingHigh(int bar, int strength)
+{
+   double centerHigh = iHigh(_Symbol, PERIOD_CURRENT, bar);
+   
+   // Check left side
+   for(int i = 1; i <= strength; i++)
+   {
+      if(iHigh(_Symbol, PERIOD_CURRENT, bar - i) >= centerHigh)
+         return false;
+   }
+   
+   // Check right side
+   for(int i = 1; i <= strength; i++)
+   {
+      if(iHigh(_Symbol, PERIOD_CURRENT, bar + i) >= centerHigh)
+         return false;
+   }
+   
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Check if bar is Swing Low (Fractal Low)                          |
+//+------------------------------------------------------------------+
+bool IsSwingLow(int bar, int strength)
+{
+   double centerLow = iLow(_Symbol, PERIOD_CURRENT, bar);
+   
+   // Check left side
+   for(int i = 1; i <= strength; i++)
+   {
+      if(iLow(_Symbol, PERIOD_CURRENT, bar - i) <= centerLow)
+         return false;
+   }
+   
+   // Check right side
+   for(int i = 1; i <= strength; i++)
+   {
+      if(iLow(_Symbol, PERIOD_CURRENT, bar + i) <= centerLow)
+         return false;
+   }
+   
+   return true;
 }
 
 //+------------------------------------------------------------------+
@@ -301,6 +415,13 @@ void UpdateFibonacciCircles()
 //+------------------------------------------------------------------+
 void CheckEntrySignals()
 {
+   // Check if Fibo setup is valid
+   if(!setupValid)
+   {
+      if(EnableDebug) Print("No valid Fibonacci setup - skipping signal check");
+      return;
+   }
+   
    // Check if max orders reached
    if(CountOpenOrders() >= MaxOrders)
       return;
@@ -790,11 +911,11 @@ bool IsBearishPriceAction()
 //+------------------------------------------------------------------+
 void DrawFibonacciCircles()
 {
-   if(fiboRange <= 0) return;
+   if(fiboRange <= 0 || !setupValid) return;
    
-   // Get time range for drawing
+   // Get time range for drawing (from swing low to current)
    datetime timeNow = TimeCurrent();
-   datetime timeStart = iTime(_Symbol, PERIOD_CURRENT, totalBars);
+   datetime timeStart = MathMin(swingHighTime, swingLowTime);
    
    // Draw horizontal lines for reference
    DrawHLine("FiboCircle_High", highPrice, clrRed, STYLE_SOLID, 2);
@@ -915,9 +1036,19 @@ void UpdateDashboard()
    info += "║   FIBONACCI CIRCLE EA v1.0      ║\n";
    info += "╚══════════════════════════════════╝\n";
    info += "\n";
-   info += "📊 Market Analysis (15 Days):\n";
-   info += StringFormat("   High:       %.5f\n", highPrice);
-   info += StringFormat("   Low:        %.5f\n", lowPrice);
+   
+   if(!setupValid)
+   {
+      info += "⚠️  Waiting for valid Swing setup...\n";
+      info += StringFormat("   Lookback: %d bars\n", SwingLookback);
+      info += StringFormat("   Strength: %d\n", SwingStrength);
+      CreateLabel("Dashboard_Info", info, Dashboard_X, Dashboard_Y, Dashboard_Color);
+      return;
+   }
+   
+   info += "📊 Swing Analysis:\n";
+   info += StringFormat("   High:       %.5f (Bar %d)\n", highPrice, swingHighBar);
+   info += StringFormat("   Low:        %.5f (Bar %d)\n", lowPrice, swingLowBar);
    info += StringFormat("   Range:      %.5f (%.0f pips)\n", fiboRange, fiboRange / _Point / 10);
    info += StringFormat("   Center:     %.5f\n", fiboCenter);
    info += "\n";
