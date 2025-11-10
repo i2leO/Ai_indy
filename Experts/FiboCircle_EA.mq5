@@ -24,6 +24,8 @@ input string   TradeComment = "FiboCircle_EA";        // Trade Comment
 input group "=== Fibonacci Circle Settings ==="
 input int      SwingLookback = 100;                   // Swing Detection Lookback Bars
 input int      SwingStrength = 5;                     // Swing Strength (Fractal Period)
+input bool     LockSwingSetup = true;                // Lock Swing Setup (Don't Update)
+input double   BreakoutPercent = 2.0;                // Breakout % to Reset Setup
 input bool     DrawFiboCircles = true;               // Draw Fibo Circles on Chart
 input color    FiboCircleColor = clrDodgerBlue;      // Fibo Circle Color
 
@@ -42,6 +44,16 @@ input int      RSI_Period = 14;                      // RSI Period
 input double   RSI_OversoldLevel = 30;               // RSI Oversold Level (< value for BUY)
 input double   RSI_OverboughtLevel = 70;             // RSI Overbought Level (> value for SELL)
 input bool     RSI_WaitReversal = false;             // Wait for RSI Reversal (Strict Mode)
+
+//+------------------------------------------------------------------+
+//| Input Parameters - Market Structure (Smart Money Concept)        |
+//+------------------------------------------------------------------+
+input group "=== Market Structure Settings ==="
+input bool     UseMarketStructure = true;            // Use Market Structure Filter
+input int      MS_LookbackBars = 20;                 // Structure Lookback Bars
+input int      MS_MinSwingSize = 100;                // Min Swing Size (Points)
+input bool     RequireBOS = false;                   // Require BOS Confirmation
+input bool     ShowStructure = true;                 // Show Structure on Chart
 
 //+------------------------------------------------------------------+
 //| Input Parameters - Entry Confirmation                            |
@@ -90,9 +102,10 @@ input int      TrailingStep = 100;                   // Trailing Step (Points)
 //| Input Parameters - Order Management                              |
 //+------------------------------------------------------------------+
 input group "=== Order Management ==="
-input int      MaxOrders = 1;                        // Maximum Concurrent Orders
+input int      MaxOrders = 5;                        // Maximum Concurrent Orders
 input int      MinOrderDistance = 500;               // Min Distance Between Orders (Points)
-input bool     AllowHedging = false;                 // Allow Hedging (Buy+Sell)
+input bool     AllowHedging = true;                  // Allow Hedging (Buy+Sell)
+input bool     AllowMultipleSameDirection = false;   // Allow Multiple Same Direction Orders
 
 //+------------------------------------------------------------------+
 //| Input Parameters - Dashboard                                     |
@@ -294,7 +307,38 @@ void UpdateFibonacciCircles()
    
    // Update only if swing points changed significantly
    bool needUpdate = false;
-   if(highPrice != currentHigh || lowPrice != currentLow)
+   
+   // Check if we should update the setup
+   bool shouldUpdate = false;
+   
+   if(!setupValid)
+   {
+      // No setup yet - always update
+      shouldUpdate = true;
+   }
+   else if(!LockSwingSetup)
+   {
+      // Lock disabled - always update when swing changes
+      shouldUpdate = (highPrice != currentHigh || lowPrice != currentLow);
+   }
+   else
+   {
+      // Lock enabled - only update if breakout occurs
+      double currentPrice = iClose(_Symbol, PERIOD_CURRENT, 0);
+      double breakoutThreshold = fiboRange * BreakoutPercent / 100.0;
+      
+      // Check if price broke above high or below low
+      bool brokeHigh = (currentPrice > highPrice + breakoutThreshold);
+      bool brokeLow = (currentPrice < lowPrice - breakoutThreshold);
+      
+      if(brokeHigh || brokeLow)
+      {
+         shouldUpdate = true;
+         if(EnableDebug) Print("!!! BREAKOUT DETECTED - Resetting Fibonacci Setup !!!");
+      }
+   }
+   
+   if(shouldUpdate && (highPrice != currentHigh || lowPrice != currentLow))
    {
       needUpdate = true;
       
@@ -551,11 +595,15 @@ bool CheckBuySignal(double currentPrice, double rsiValue, double rsiPrev)
       }
    }
    
-   // Check if already have BUY order
-   if(!AllowHedging && HasOpenPosition(POSITION_TYPE_BUY))
+   // Check if already have BUY order (only if not allowing multiple same direction)
+   if(!AllowMultipleSameDirection && HasOpenPosition(POSITION_TYPE_BUY))
    {
-      if(EnableDebug) Print("[BUY] REJECTED: Already have BUY position (Hedging disabled)");
-      return false;
+      // Check if existing BUY is too close
+      if(HasPositionNearPrice(POSITION_TYPE_BUY, currentPrice, MinOrderDistance))
+      {
+         if(EnableDebug) Print("[BUY] REJECTED: Already have BUY position too close (", MinOrderDistance, " points)");
+         return false;
+      }
    }
    
    // Check price action if enabled
@@ -648,11 +696,15 @@ bool CheckSellSignal(double currentPrice, double rsiValue, double rsiPrev)
       }
    }
    
-   // Check if already have SELL order
-   if(!AllowHedging && HasOpenPosition(POSITION_TYPE_SELL))
+   // Check if already have SELL order (only if not allowing multiple same direction)
+   if(!AllowMultipleSameDirection && HasOpenPosition(POSITION_TYPE_SELL))
    {
-      if(EnableDebug) Print("[SELL] REJECTED: Already have SELL position (Hedging disabled)");
-      return false;
+      // Check if existing SELL is too close
+      if(HasPositionNearPrice(POSITION_TYPE_SELL, currentPrice, MinOrderDistance))
+      {
+         if(EnableDebug) Print("[SELL] REJECTED: Already have SELL position too close (", MinOrderDistance, " points)");
+         return false;
+      }
    }
    
    // Check price action if enabled
@@ -861,6 +913,36 @@ bool HasOpenPosition(ENUM_POSITION_TYPE posType)
 }
 
 //+------------------------------------------------------------------+
+//| Check if has position near price                                  |
+//+------------------------------------------------------------------+
+bool HasPositionNearPrice(ENUM_POSITION_TYPE posType, double checkPrice, int minDistance)
+{
+   double minDist = minDistance * _Point;
+   
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket <= 0) continue;
+      
+      if(PositionGetString(POSITION_SYMBOL) == _Symbol && 
+         PositionGetInteger(POSITION_MAGIC) == MagicNumber &&
+         PositionGetInteger(POSITION_TYPE) == posType)
+      {
+         double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+         double distance = MathAbs(checkPrice - openPrice);
+         
+         if(distance < minDist)
+         {
+            if(EnableDebug) Print("Found ", EnumToString(posType), " position at ", openPrice, 
+                                  " distance: ", distance/_Point, " points (min: ", minDistance, ")");
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
 //| Check Bullish Price Action                                        |
 //+------------------------------------------------------------------+
 bool IsBullishPriceAction()
@@ -983,6 +1065,7 @@ void DrawCircle(string name, datetime time1, datetime time2, double centerPrice,
    ObjectSetInteger(0, name, OBJPROP_BACK, true);
    ObjectSetInteger(0, name, OBJPROP_FILL, false);
    ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_ZORDER, 0);  // Send to back
 }
 
 //+------------------------------------------------------------------+
@@ -1001,6 +1084,7 @@ void DrawHLine(string name, double price, color clr, ENUM_LINE_STYLE style, int 
    ObjectSetInteger(0, name, OBJPROP_WIDTH, width);
    ObjectSetInteger(0, name, OBJPROP_BACK, true);
    ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_ZORDER, 0);  // Send to back
 }
 
 //+------------------------------------------------------------------+
@@ -1024,6 +1108,7 @@ void DrawLabel(string name, string text, datetime time, double price, color clr)
    ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT);
    ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
    ObjectSetInteger(0, name, OBJPROP_BACK, false);
+   ObjectSetInteger(0, name, OBJPROP_ZORDER, 1000);  // Bring to front
 }
 
 //+------------------------------------------------------------------+
@@ -1050,7 +1135,7 @@ void UpdateDashboard()
    info += StringFormat("   High:       %.5f (Bar %d)\n", highPrice, swingHighBar);
    info += StringFormat("   Low:        %.5f (Bar %d)\n", lowPrice, swingLowBar);
    info += StringFormat("   Range:      %.5f (%.0f pips)\n", fiboRange, fiboRange / _Point / 10);
-   info += StringFormat("   Center:     %.5f\n", fiboCenter);
+   info += StringFormat("   Setup:      %s\n", LockSwingSetup ? "🔒 LOCKED" : "🔓 Dynamic");
    info += "\n";
    info += "🎯 ENTRY Levels:\n";
    info += StringFormat("   🟢 BUY:     %.5f (Fibo %.1f%%)\n", entryPriceLow, BuyEntryLevel*100);
@@ -1109,6 +1194,7 @@ void UpdateDashboard()
    
    // Positions info
    int totalPos = CountOpenOrders();
+   int buyPos = 0, sellPos = 0;
    double totalProfit = 0;
    for(int i = 0; i < PositionsTotal(); i++)
    {
@@ -1118,13 +1204,18 @@ void UpdateDashboard()
          PositionGetInteger(POSITION_MAGIC) == MagicNumber)
       {
          totalProfit += PositionGetDouble(POSITION_PROFIT);
+         if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
+            buyPos++;
+         else
+            sellPos++;
       }
    }
    
    info += "💼 Active Positions:\n";
-   info += StringFormat("   Count:      %d / %d\n", totalPos, MaxOrders);
+   info += StringFormat("   Total:      %d / %d\n", totalPos, MaxOrders);
    if(totalPos > 0)
    {
+      info += StringFormat("   🟢 BUY:     %d | 🔴 SELL:    %d\n", buyPos, sellPos);
       string profitColor = totalProfit >= 0 ? "🟢" : "🔴";
       info += StringFormat("   Profit:     %s %.2f %s\n", profitColor, totalProfit, AccountInfoString(ACCOUNT_CURRENCY));
    }
@@ -1134,6 +1225,8 @@ void UpdateDashboard()
    info += StringFormat("   Lot Size:   %.2f\n", UseAutoRisk ? 0.0 : FixedLot);
    info += StringFormat("   Trailing:   %s\n", UseTrailingStop ? "ON" : "OFF");
    info += StringFormat("   RSI Filter: %s\n", UseRSIFilter ? "ON" : "OFF");
+   info += StringFormat("   Hedging:    %s\n", AllowHedging ? "ON" : "OFF");
+   info += StringFormat("   Multi-Same: %s\n", AllowMultipleSameDirection ? "ON" : "OFF");
    
    CreateLabel("Dashboard_Info", info, Dashboard_X, Dashboard_Y, Dashboard_Color);
 }
@@ -1156,6 +1249,8 @@ void CreateLabel(string name, string text, int x, int y, color clr)
    ObjectSetString(0, name, OBJPROP_TEXT, text);
    ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
    ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_BACK, false);
+   ObjectSetInteger(0, name, OBJPROP_ZORDER, 1001);  // Dashboard on top
 }
 
 //+------------------------------------------------------------------+
