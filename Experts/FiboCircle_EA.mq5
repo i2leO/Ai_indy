@@ -49,10 +49,10 @@ input bool     RSI_WaitReversal = false;             // Wait for RSI Reversal (S
 //| Input Parameters - Market Structure (Smart Money Concept)        |
 //+------------------------------------------------------------------+
 input group "=== Market Structure Settings ==="
-input bool     UseMarketStructure = true;            // Use Market Structure Filter
+input bool     UseMarketStructure = true;            // Show Market Structure Info
+input bool     BlockCounterTrend = false;            // Block Counter-Trend Trades
 input int      MS_LookbackBars = 20;                 // Structure Lookback Bars
 input int      MS_MinSwingSize = 100;                // Min Swing Size (Points)
-input bool     RequireBOS = false;                   // Require BOS Confirmation
 input bool     ShowStructure = true;                 // Show Structure on Chart
 
 //+------------------------------------------------------------------+
@@ -158,6 +158,16 @@ double tpPriceLow = 0;
 double slPriceHigh = 0;
 double slPriceLow = 0;
 
+// Market Structure Variables (for display only)
+enum MS_TREND {MS_BULLISH, MS_BEARISH, MS_NEUTRAL};
+MS_TREND currentTrend = MS_NEUTRAL;
+double lastHigherHigh = 0;
+double lastHigherLow = 0;
+double lastLowerHigh = 0;
+double lastLowerLow = 0;
+bool chochDetected = false;
+string chochType = "";  // "Bullish" or "Bearish"
+
 //+------------------------------------------------------------------+
 //| Expert initialization function                                    |
 //+------------------------------------------------------------------+
@@ -180,6 +190,8 @@ int OnInit()
    Print("Swing Detection: Lookback=", SwingLookback, " bars, Strength=", SwingStrength);
    Print("BUY Entry: Fibo ", BuyEntryLevel*100, "% | SELL Entry: Fibo ", SellEntryLevel*100, "%");
    Print("TP Level: Fibo ", TPFiboLevel*100, "%");
+   Print("Market Structure: ", UseMarketStructure ? "Display Only" : "Disabled");
+   Print("Block Counter-Trend: ", BlockCounterTrend ? "YES (Strict)" : "NO (Trade All)");
    Print("RSI Filter: ", UseRSIFilter ? "Enabled" : "Disabled");
    if(UseRSIFilter)
    {
@@ -202,6 +214,7 @@ void OnDeinit(const int reason)
    // Remove all objects created by EA
    ObjectsDeleteAll(0, "FiboCircle_");
    ObjectsDeleteAll(0, "Dashboard_");
+   ObjectsDeleteAll(0, "MS_");  // Market Structure objects
    
    Print("FiboCircle EA Deinitialized");
 }
@@ -218,6 +231,12 @@ void OnTick()
    if(isNewBar)
    {
       lastBarTime = currentBarTime;
+      
+      // Update Market Structure first
+      if(UseMarketStructure)
+      {
+         UpdateMarketStructure();
+      }
       
       // Update Fibonacci Circles
       UpdateFibonacciCircles();
@@ -455,6 +474,203 @@ bool IsSwingLow(int bar, int strength)
 }
 
 //+------------------------------------------------------------------+
+//| Update Market Structure (CHoCH/BOS Detection)                     |
+//+------------------------------------------------------------------+
+void UpdateMarketStructure()
+{
+   // Find recent swing highs and lows
+   double swingHighs[];
+   double swingLows[];
+   int swingHighBars[];
+   int swingLowBars[];
+   
+   ArrayResize(swingHighs, 0);
+   ArrayResize(swingLows, 0);
+   ArrayResize(swingHighBars, 0);
+   ArrayResize(swingLowBars, 0);
+   
+   // Scan for swing points in lookback period
+   for(int i = 3; i < MS_LookbackBars; i++)
+   {
+      // Check for swing high
+      if(IsSwingHigh(i, 2))  // Using smaller strength for more sensitivity
+      {
+         double high = iHigh(_Symbol, PERIOD_CURRENT, i);
+         ArrayResize(swingHighs, ArraySize(swingHighs) + 1);
+         ArrayResize(swingHighBars, ArraySize(swingHighBars) + 1);
+         swingHighs[ArraySize(swingHighs)-1] = high;
+         swingHighBars[ArraySize(swingHighBars)-1] = i;
+      }
+      
+      // Check for swing low
+      if(IsSwingLow(i, 2))
+      {
+         double low = iLow(_Symbol, PERIOD_CURRENT, i);
+         ArrayResize(swingLows, ArraySize(swingLows) + 1);
+         ArrayResize(swingLowBars, ArraySize(swingLowBars) + 1);
+         swingLows[ArraySize(swingLows)-1] = low;
+         swingLowBars[ArraySize(swingLowBars)-1] = i;
+      }
+   }
+   
+   // Need at least 2 highs and 2 lows to determine structure
+   if(ArraySize(swingHighs) < 2 || ArraySize(swingLows) < 2)
+   {
+      currentTrend = MS_NEUTRAL;
+      return;
+   }
+   
+   // Get most recent swing points
+   double recentHigh1 = swingHighs[0];
+   double recentHigh2 = swingHighs[1];
+   double recentLow1 = swingLows[0];
+   double recentLow2 = swingLows[1];
+   
+   int recentHighBar1 = swingHighBars[0];
+   int recentHighBar2 = swingHighBars[1];
+   int recentLowBar1 = swingLowBars[0];
+   int recentLowBar2 = swingLowBars[1];
+   
+   // Check swing size validity
+   double highSwingSize = MathAbs(recentHigh1 - recentHigh2);
+   double lowSwingSize = MathAbs(recentLow1 - recentLow2);
+   double minSwingSize = MS_MinSwingSize * _Point;
+   
+   MS_TREND previousTrend = currentTrend;
+   chochDetected = false;
+   bosDetected = false;
+   
+   // Determine current trend based on swing structure
+   // BULLISH: Higher Highs (HH) + Higher Lows (HL)
+   if(recentHigh1 > recentHigh2 && recentLow1 > recentLow2 && lowSwingSize >= minSwingSize)
+   {
+      lastHigherHigh = recentHigh1;
+      lastHigherLow = recentLow1;
+      
+      if(currentTrend != MS_BULLISH)
+      {
+         // CHoCH from Bearish to Bullish
+         chochDetected = true;
+         chochType = "Bullish CHoCH";
+         if(EnableDebug) Print("🔵 BULLISH CHoCH DETECTED! HH:", recentHigh1, " HL:", recentLow1);
+      }
+      else
+      {
+         // BOS - continuation of bullish trend
+         bosDetected = true;
+         if(EnableDebug) Print("🟢 BULLISH BOS - Trend Continuation");
+      }
+      
+      currentTrend = MS_BULLISH;
+   }
+   // BEARISH: Lower Highs (LH) + Lower Lows (LL)
+   else if(recentHigh1 < recentHigh2 && recentLow1 < recentLow2 && highSwingSize >= minSwingSize)
+   {
+      lastLowerHigh = recentHigh1;
+      lastLowerLow = recentLow1;
+      
+      if(currentTrend != MS_BEARISH)
+      {
+         // CHoCH from Bullish to Bearish
+         chochDetected = true;
+         chochType = "Bearish CHoCH";
+         if(EnableDebug) Print("🔴 BEARISH CHoCH DETECTED! LH:", recentHigh1, " LL:", recentLow1);
+      }
+      else
+      {
+         // BOS - continuation of bearish trend
+         bosDetected = true;
+         if(EnableDebug) Print("🔴 BEARISH BOS - Trend Continuation");
+      }
+      
+      currentTrend = MS_BEARISH;
+   }
+   else
+   {
+      currentTrend = MS_NEUTRAL;
+   }
+   
+   // Draw structure on chart
+   if(ShowStructure)
+   {
+      DrawMarketStructure(swingHighs, swingHighBars, swingLows, swingLowBars);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Draw Market Structure on Chart                                    |
+//+------------------------------------------------------------------+
+void DrawMarketStructure(double &highs[], int &highBars[], double &lows[], int &lowBars[])
+{
+   // Draw swing high lines
+   for(int i = 0; i < ArraySize(highs) - 1; i++)
+   {
+      string name = "MS_High_" + IntegerToString(i);
+      datetime time1 = iTime(_Symbol, PERIOD_CURRENT, highBars[i]);
+      datetime time2 = iTime(_Symbol, PERIOD_CURRENT, highBars[i+1]);
+      
+      if(ObjectFind(0, name) < 0)
+         ObjectCreate(0, name, OBJ_TREND, 0, time1, highs[i], time2, highs[i+1]);
+      else
+      {
+         ObjectMove(0, name, 0, time1, highs[i]);
+         ObjectMove(0, name, 1, time2, highs[i+1]);
+      }
+      
+      color lineColor = (highs[i] > highs[i+1]) ? clrLime : clrRed;
+      ObjectSetInteger(0, name, OBJPROP_COLOR, lineColor);
+      ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
+      ObjectSetInteger(0, name, OBJPROP_STYLE, STYLE_SOLID);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_RAY_RIGHT, false);
+   }
+   
+   // Draw swing low lines
+   for(int i = 0; i < ArraySize(lows) - 1; i++)
+   {
+      string name = "MS_Low_" + IntegerToString(i);
+      datetime time1 = iTime(_Symbol, PERIOD_CURRENT, lowBars[i]);
+      datetime time2 = iTime(_Symbol, PERIOD_CURRENT, lowBars[i+1]);
+      
+      if(ObjectFind(0, name) < 0)
+         ObjectCreate(0, name, OBJ_TREND, 0, time1, lows[i], time2, lows[i+1]);
+      else
+      {
+         ObjectMove(0, name, 0, time1, lows[i]);
+         ObjectMove(0, name, 1, time2, lows[i+1]);
+      }
+      
+      color lineColor = (lows[i] > lows[i+1]) ? clrLime : clrRed;
+      ObjectSetInteger(0, name, OBJPROP_COLOR, lineColor);
+      ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
+      ObjectSetInteger(0, name, OBJPROP_STYLE, STYLE_SOLID);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_RAY_RIGHT, false);
+   }
+   
+   // Draw CHoCH label if detected
+   if(chochDetected)
+   {
+      string chochLabel = "MS_CHoCH";
+      datetime chochTime = iTime(_Symbol, PERIOD_CURRENT, 1);
+      double chochPrice = (currentTrend == MS_BULLISH) ? lastHigherLow : lastLowerHigh;
+      
+      if(ObjectFind(0, chochLabel) < 0)
+         ObjectCreate(0, chochLabel, OBJ_TEXT, 0, chochTime, chochPrice);
+      else
+         ObjectMove(0, chochLabel, 0, chochTime, chochPrice);
+      
+      ObjectSetString(0, chochLabel, OBJPROP_TEXT, "⚡ " + chochType);
+      ObjectSetInteger(0, chochLabel, OBJPROP_COLOR, clrYellow);
+      ObjectSetInteger(0, chochLabel, OBJPROP_FONTSIZE, 10);
+      ObjectSetString(0, chochLabel, OBJPROP_FONT, "Arial Bold");
+      ObjectSetInteger(0, chochLabel, OBJPROP_BACK, false);
+   }
+}
+
+//+------------------------------------------------------------------+
 //| Check Entry Signals                                               |
 //+------------------------------------------------------------------+
 void CheckEntrySignals()
@@ -595,6 +811,30 @@ bool CheckBuySignal(double currentPrice, double rsiValue, double rsiPrev)
       }
    }
    
+   // Check Market Structure for BUY (Warning only, or block if enabled)
+   if(UseMarketStructure && BlockCounterTrend)
+   {
+      // STRICT MODE: Block trades against trend
+      if(currentTrend != MS_BULLISH)
+      {
+         if(EnableDebug) Print("[BUY] ⚠️  BLOCKED: Counter-trend trade. Structure:", EnumToString(currentTrend));
+         return false;
+      }
+      if(EnableDebug) Print("[BUY] ✅ Market Structure: BULLISH - Trade allowed");
+   }
+   else if(UseMarketStructure)
+   {
+      // DISPLAY MODE: Show warning but allow trade
+      if(currentTrend != MS_BULLISH)
+      {
+         Print("[BUY] ⚠️  WARNING: Counter-trend trade! Current Structure:", EnumToString(currentTrend), " - Trading anyway");
+      }
+      else
+      {
+         if(EnableDebug) Print("[BUY] ✅ Market Structure: BULLISH - Trade with trend");
+      }
+   }
+   
    // Check if already have BUY order (only if not allowing multiple same direction)
    if(!AllowMultipleSameDirection && HasOpenPosition(POSITION_TYPE_BUY))
    {
@@ -693,6 +933,30 @@ bool CheckSellSignal(double currentPrice, double rsiValue, double rsiPrev)
             return false;
          }
          if(EnableDebug) Print("[SELL] RSI condition MET: RSI=", rsiValue, " (above ", RSI_OversoldLevel, ")");
+      }
+   }
+   
+   // Check Market Structure for SELL (Warning only, or block if enabled)
+   if(UseMarketStructure && BlockCounterTrend)
+   {
+      // STRICT MODE: Block trades against trend
+      if(currentTrend != MS_BEARISH)
+      {
+         if(EnableDebug) Print("[SELL] ⚠️  BLOCKED: Counter-trend trade. Structure:", EnumToString(currentTrend));
+         return false;
+      }
+      if(EnableDebug) Print("[SELL] ✅ Market Structure: BEARISH - Trade allowed");
+   }
+   else if(UseMarketStructure)
+   {
+      // DISPLAY MODE: Show warning but allow trade
+      if(currentTrend != MS_BEARISH)
+      {
+         Print("[SELL] ⚠️  WARNING: Counter-trend trade! Current Structure:", EnumToString(currentTrend), " - Trading anyway");
+      }
+      else
+      {
+         if(EnableDebug) Print("[SELL] ✅ Market Structure: BEARISH - Trade with trend");
       }
    }
    
@@ -1192,6 +1456,41 @@ void UpdateDashboard()
       info += "\n";
    }
    
+   // Market Structure Info
+   if(UseMarketStructure)
+   {
+      info += "📐 Market Structure:\n";
+      string trendIcon = "";
+      string trendText = "";
+      
+      if(currentTrend == MS_BULLISH)
+      {
+         trendIcon = "🟢";
+         trendText = "BULLISH (HH+HL)";
+      }
+      else if(currentTrend == MS_BEARISH)
+      {
+         trendIcon = "🔴";
+         trendText = "BEARISH (LH+LL)";
+      }
+      else
+      {
+         trendIcon = "⚪";
+         trendText = "NEUTRAL";
+      }
+      
+      info += StringFormat("   Trend:      %s %s\n", trendIcon, trendText);
+      
+      if(chochDetected)
+         info += StringFormat("   Signal:     ⚡ %s\n", chochType);
+      else if(bosDetected)
+         info += "   Signal:     ✅ BOS (Continuation)\n";
+      else
+         info += "   Signal:     ⏳ Waiting...\n";
+         
+      info += "\n";
+   }
+   
    // Positions info
    int totalPos = CountOpenOrders();
    int buyPos = 0, sellPos = 0;
@@ -1224,6 +1523,7 @@ void UpdateDashboard()
    info += StringFormat("   Lot Mode:   %s\n", UseAutoRisk ? "Auto Risk" : "Fixed");
    info += StringFormat("   Lot Size:   %.2f\n", UseAutoRisk ? 0.0 : FixedLot);
    info += StringFormat("   Trailing:   %s\n", UseTrailingStop ? "ON" : "OFF");
+   info += StringFormat("   Structure:  %s\n", UseMarketStructure ? (BlockCounterTrend ? "STRICT" : "INFO") : "OFF");
    info += StringFormat("   RSI Filter: %s\n", UseRSIFilter ? "ON" : "OFF");
    info += StringFormat("   Hedging:    %s\n", AllowHedging ? "ON" : "OFF");
    info += StringFormat("   Multi-Same: %s\n", AllowMultipleSameDirection ? "ON" : "OFF");
@@ -1249,8 +1549,9 @@ void CreateLabel(string name, string text, int x, int y, color clr)
    ObjectSetString(0, name, OBJPROP_TEXT, text);
    ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
    ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
-   ObjectSetInteger(0, name, OBJPROP_BACK, false);
-   ObjectSetInteger(0, name, OBJPROP_ZORDER, 1001);  // Dashboard on top
+   ObjectSetInteger(0, name, OBJPROP_BACK, false);  // Foreground
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, false);
+   ObjectSetInteger(0, name, OBJPROP_ZORDER, 2000);  // Very top layer
 }
 
 //+------------------------------------------------------------------+
